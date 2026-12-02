@@ -126,6 +126,9 @@ pub struct AppState {
     /// (see `singleflight`) — the guard against a cold-cache request burst, on a
     /// reload or right after login, hammering Discord's rate limit.
     pub flight: Arc<SingleFlight>,
+    /// The last good answer for which servers the bot is in, served while a
+    /// fresh walk runs in the background (see `bot_guilds.rs`).
+    pub bot_guilds: Arc<crate::bot_guilds::BotGuilds>,
     pub dispatcher: Option<Arc<DispatcherApi>>,
     /// Short-link store (see `shortlink.rs`); None when the feature is off.
     pub shortlinks: Option<Arc<ShortLinkStore>>,
@@ -911,13 +914,15 @@ pub async fn custom_apps_add(
             let discord = st.discord.clone();
             let app_id = application_id.clone();
             tokio::spawn(async move {
-                if discord.install_commands_via_secret(&app_id, &secret).await {
-                    tracing::info!(application_id = %app_id, "installed command set on custom app");
-                } else {
-                    tracing::warn!(
+                match discord.install_commands_via_secret(&app_id, &secret).await {
+                    Ok(()) => {
+                        tracing::info!(application_id = %app_id, "installed command set on custom app")
+                    }
+                    Err(reason) => tracing::warn!(
                         application_id = %app_id,
+                        %reason,
                         "couldn't install commands on custom app (best-effort, skipped)"
-                    );
+                    ),
                 }
             });
         }
@@ -1019,13 +1024,15 @@ pub async fn custom_apps_remove(
             let discord = st.discord.clone();
             let app_id = application_id.clone();
             tokio::spawn(async move {
-                if discord.clear_commands_via_secret(&app_id, &secret).await {
-                    tracing::info!(application_id = %app_id, "cleared command set on unregistered app");
-                } else {
-                    tracing::warn!(
+                match discord.clear_commands_via_secret(&app_id, &secret).await {
+                    Ok(()) => {
+                        tracing::info!(application_id = %app_id, "cleared command set on unregistered app")
+                    }
+                    Err(reason) => tracing::warn!(
                         application_id = %app_id,
+                        %reason,
                         "couldn't clear commands on unregistered app (best-effort, skipped)"
-                    );
+                    ),
                 }
             });
         }
@@ -2255,38 +2262,84 @@ fn scan_cached_guilds(value: &Value, guild: &str) -> Option<Option<UsableGuild>>
     }
 }
 
+/// Cache key of the bot's server list, and the single-flight gate around its walk.
+const BOT_GUILDS_KEY: &str = "botguilds";
+
+async fn cached_bot_guilds(st: &AppState) -> Option<HashSet<String>> {
+    let v = st.cache.get(BOT_GUILDS_KEY).await?;
+    Vec::<String>::deserialize(v.as_ref())
+        .ok()
+        .map(|ids| ids.into_iter().collect())
+}
+
 /// The set of guild ids the bot is in (cached). Best-effort: an error here only
 /// costs the picker its "bot already added" annotation, never a failed request.
+///
+/// A read that misses the short cache is answered from the last walk when that
+/// is recent, and a fresh walk runs in the background (`bot_guilds.rs`); only a
+/// cold process or `fresh` waits for one.
 pub(crate) async fn bot_guild_set(st: &AppState, fresh: bool) -> HashSet<String> {
-    const KEY: &str = "botguilds";
     if !fresh {
-        if let Some(v) = st.cache.get(KEY).await {
-            if let Ok(ids) = Vec::<String>::deserialize(v.as_ref()) {
-                return ids.into_iter().collect();
+        if let Some(ids) = cached_bot_guilds(st).await {
+            return ids;
+        }
+        let recent = st.bot_guilds.recent(
+            std::time::Instant::now(),
+            crate::bot_guilds::SERVE_STALE_FOR,
+        );
+        if let Some(ids) = recent {
+            if let Some(claim) = st.bot_guilds.begin_refresh() {
+                let st = st.clone();
+                tokio::spawn(async move {
+                    let _claim = claim;
+                    if let Err(e) = refresh_bot_guilds(&st, true).await {
+                        tracing::info!(error = %e, "background refresh of the bot's servers failed");
+                    }
+                });
             }
+            return (*ids).clone();
         }
     }
+    match refresh_bot_guilds(st, !fresh).await {
+        Ok(ids) => ids,
+        Err(_) => st
+            .bot_guilds
+            .recent(std::time::Instant::now(), crate::bot_guilds::FALLBACK_FOR)
+            .map(|ids| (*ids).clone())
+            .unwrap_or_default(),
+    }
+}
+
+/// Walk the bot's server list now, and keep the answer (shared cache + the
+/// in-process snapshot). `use_cache` lets a caller that queued behind another
+/// walk take that walk's answer instead of starting its own; the Top.gg count
+/// and an explicit refresh pass `false`. A failure is returned, never folded
+/// into an empty set: the count is published, and absence reads as "not here".
+pub(crate) async fn refresh_bot_guilds(
+    st: &AppState,
+    use_cache: bool,
+) -> Result<HashSet<String>, AppError> {
     // A *single global* key paginating the tight `/users/@me/guilds` bot route:
     // without coalescing, every user whose `botguilds` cache lapsed at once
     // re-paginates it in parallel — the classic shared-key stampede. The gate
-    // makes the whole fleet of misses share one pagination.
-    let _gate = st.flight.acquire(KEY).await;
-    if !fresh {
-        if let Some(v) = st.cache.get(KEY).await {
-            if let Ok(ids) = Vec::<String>::deserialize(v.as_ref()) {
-                return ids.into_iter().collect();
-            }
+    // makes the whole fleet of misses share one pagination, and keeps the
+    // Top.gg poster's walk from running beside a picker's.
+    let _gate = st.flight.acquire(BOT_GUILDS_KEY).await;
+    if use_cache {
+        if let Some(ids) = cached_bot_guilds(st).await {
+            return Ok(ids);
         }
     }
-    match st.discord.bot_guild_ids().await {
-        Ok(ids) => {
-            if let Ok(val) = serde_json::to_value(&ids) {
-                st.cache.put(KEY.to_string(), Arc::new(val)).await;
-            }
-            ids.into_iter().collect()
-        }
-        Err(_) => HashSet::new(),
+    let ids = st.discord.bot_guild_ids().await?;
+    if let Ok(val) = serde_json::to_value(&ids) {
+        st.cache
+            .put(BOT_GUILDS_KEY.to_string(), Arc::new(val))
+            .await;
     }
+    let ids: HashSet<String> = ids.into_iter().collect();
+    st.bot_guilds
+        .store(Arc::new(ids.clone()), std::time::Instant::now());
+    Ok(ids)
 }
 
 // ── Cached guild reads ─────────────────────────────────────────────────────

@@ -206,6 +206,32 @@ impl RestError {
     }
 }
 
+/// A Discord API path as a route shape for a log line:
+/// `/channels/:id/thread-members/:id`. Allow-list, not deny-list: an
+/// interaction follow-up's path carries the interaction token, so a segment
+/// survives only if it is a short lowercase word, which no id or token is.
+fn route_shape(path: &str) -> String {
+    let is_word = |seg: &str| {
+        seg.len() <= 24
+            && !seg.is_empty()
+            && seg
+                .trim_start_matches('@')
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b == b'-')
+    };
+    let path = path
+        .find("/api/v")
+        .and_then(|i| path[i + 5..].find('/').map(|j| &path[i + 5 + j..]))
+        .unwrap_or(path);
+    path.split('/')
+        .filter(|seg| !seg.is_empty())
+        .fold(String::new(), |mut shape, seg| {
+            shape.push('/');
+            shape.push_str(if is_word(seg) { seg } else { ":id" });
+            shape
+        })
+}
+
 /// Classify a non-2xx, non-429, non-5xx answer by Discord's error `code`.
 pub fn classify_refusal(status: u16, body: &str) -> Refusal {
     let code = serde_json::from_str::<Value>(body)
@@ -592,10 +618,16 @@ impl Discord {
                 }
                 Ok(resp) => {
                     let status = resp.status().as_u16();
+                    let resp_url = resp.url().clone();
                     let body = resp.text().await.unwrap_or_default();
                     let refusal = classify_refusal(status, &body);
                     if refusal != Refusal::NotFound {
-                        tracing::warn!(status, ?refusal, "discord refused a request");
+                        tracing::warn!(
+                            status,
+                            ?refusal,
+                            route = %route_shape(resp_url.path()),
+                            "discord refused a request"
+                        );
                     }
                     return Err(RestError::Refused(refusal));
                 }
@@ -1587,6 +1619,23 @@ pub fn audit_reason(reason: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_refusal_names_its_route_but_never_an_id_or_token() {
+        assert_eq!(
+            route_shape("/api/v10/channels/1442236512345678901/thread-members/123456789012345678"),
+            "/channels/:id/thread-members/:id"
+        );
+        assert_eq!(
+            route_shape(
+                "/api/v10/webhooks/1511769679096447016/aW50ZXJhY3Rpb246MTQ0MjIzNjUxMjM0NTY3ODkwMTp0b2tlbg/messages/@original"
+            ),
+            "/webhooks/:id/:id/messages/@original"
+        );
+        // A path that never went through `/api/vN` (the debug stand-in) still
+        // gets shaped.
+        assert_eq!(route_shape("/guilds/123/channels"), "/guilds/:id/channels");
+    }
+
     use super::*;
 
     /// A routine, user-caused connect outcome must never answer 5xx, and a

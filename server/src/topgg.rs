@@ -95,11 +95,13 @@ pub fn spawn(state: AppState) {
 
 /// One read-and-report cycle. Every exit is best-effort; the next tick retries.
 async fn post_once(st: &AppState, http: &reqwest::Client, url: &str, token: &str) {
-    // Read the count from Discord directly rather than through the picker's
-    // cached `botguilds` helper: that one folds a failed fetch into an empty set,
-    // and a failure must never be published as a real number (see
-    // `postable_count`). One extra paginated call per half hour is nothing.
-    let count = match st.discord.bot_guild_ids().await {
+    // Walk Discord live (no cache) rather than through the picker's
+    // `bot_guild_set`: that one folds a failed fetch into an empty set, and a
+    // failure must never be published as a real number (see `postable_count`).
+    // Going through `refresh_bot_guilds` shares the picker's single-flight gate,
+    // so the two walks never run side by side into the route's rate limit, and
+    // this walk's answer refreshes the picker's snapshot every half hour.
+    let count = match crate::routes::refresh_bot_guilds(st, false).await {
         Ok(ids) => ids.len(),
         Err(e) => {
             tracing::info!(error = %e, "top.gg stats skipped: guild count unavailable");

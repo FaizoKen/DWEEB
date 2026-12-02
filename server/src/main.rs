@@ -18,6 +18,7 @@ mod ai;
 mod ai_usage;
 mod auth;
 mod avatar;
+mod bot_guilds;
 mod cache;
 mod config;
 mod discord;
@@ -590,6 +591,7 @@ async fn run() {
         )),
         cache: Arc::new(cache),
         flight: Arc::new(crate::singleflight::SingleFlight::new()),
+        bot_guilds: Arc::new(crate::bot_guilds::BotGuilds::new()),
         dispatcher,
         shortlinks,
         avatars,

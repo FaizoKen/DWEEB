@@ -1108,6 +1108,8 @@ impl OpenTask {
         };
         tracing::warn!(
             ?e,
+            guild = %self.guild_id,
+            panel = %self.instance_id,
             "add the opener to their ticket thread — rolling it back"
         );
         self.roll_back(thread).await;

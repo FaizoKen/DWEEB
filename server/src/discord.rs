@@ -137,6 +137,37 @@ pub struct Discord {
     bot_auth: String,
     /// Caps concurrent bot-token calls to Discord (global rate-budget guard).
     bot_sem: Arc<Semaphore>,
+    /// When the bot's `/users/@me/guilds` bucket next has room — see
+    /// [`Discord::bot_guild_ids`].
+    guilds_pace: BucketPacer,
+}
+
+/// Waits out a rate-limit bucket that Discord said is spent, before the next
+/// request in it, instead of sending that request into a 429.
+///
+/// The longest wait it will impose is [`MAX_RETRY_WAIT`]: a bucket that resets
+/// later than that is left to the 429 retry in [`send_with_retry`], which
+/// already refuses to hold a caller for longer.
+#[derive(Default)]
+pub(crate) struct BucketPacer {
+    not_before: std::sync::Mutex<Option<tokio::time::Instant>>,
+}
+
+impl BucketPacer {
+    /// Sleep until the bucket has room again, if the last answer spent it.
+    pub(crate) async fn ready(&self) {
+        let until = *self.not_before.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(until) = until {
+            tokio::time::sleep_until(until).await;
+        }
+    }
+
+    /// Record what the last answer said about the bucket: `Some(wait)` when it
+    /// spent the last slot ([`bucket_pause`]), `None` when room remains.
+    pub(crate) fn note(&self, pause: Option<Duration>) {
+        let until = pause.map(|p| tokio::time::Instant::now() + p.min(MAX_RETRY_WAIT));
+        *self.not_before.lock().unwrap_or_else(|p| p.into_inner()) = until;
+    }
 }
 
 /// Trimmed guild role. `color` is Discord's integer form; the frontend can
@@ -639,6 +670,7 @@ impl Discord {
             http,
             bot_auth: format!("Bot {token}"),
             bot_sem: Arc::new(Semaphore::new(max_concurrency.max(1))),
+            guilds_pace: BucketPacer::default(),
         }
     }
 
@@ -1425,15 +1457,24 @@ impl Discord {
     /// its own credentials. Run for custom apps at registration so their bot
     /// gets the same right-click menus as the main app (the dispatcher
     /// answers them regardless of which app the interaction arrives under).
-    /// `false` on any failure; callers never block on this.
-    pub async fn install_commands_via_secret(&self, client_id: &str, client_secret: &str) -> bool {
+    /// `Err` says which step failed and how, for the log; callers never block
+    /// on this.
+    pub async fn install_commands_via_secret(
+        &self,
+        client_id: &str,
+        client_secret: &str,
+    ) -> Result<(), String> {
         self.put_commands_via_secret(client_id, client_secret, &command_set())
             .await
     }
 
     /// Best-effort: clear an app's command set when it is unregistered, so
     /// its context menus don't dangle once the dispatcher stops serving it.
-    pub async fn clear_commands_via_secret(&self, client_id: &str, client_secret: &str) -> bool {
+    pub async fn clear_commands_via_secret(
+        &self,
+        client_id: &str,
+        client_secret: &str,
+    ) -> Result<(), String> {
         self.put_commands_via_secret(client_id, client_secret, &serde_json::json!([]))
             .await
     }
@@ -1442,17 +1483,21 @@ impl Discord {
     /// client-credentials grant with the `applications.commands.update`
     /// scope, then `PUT /applications/{id}/commands` with the Bearer token —
     /// no bot token involved, exactly what the stored client secret allows.
+    ///
+    /// The error names the step and Discord's answer (status plus its OAuth
+    /// error or JSON error code), never the secret or the token: about a third
+    /// of these failed in November 2026 with nothing in the log to say why.
     async fn put_commands_via_secret(
         &self,
         client_id: &str,
         client_secret: &str,
         commands: &Value,
-    ) -> bool {
+    ) -> Result<(), String> {
         #[derive(Deserialize)]
         struct Grant {
             access_token: String,
         }
-        let Ok(resp) = self
+        let resp = self
             .http
             .post(format!("{API_BASE}/oauth2/token"))
             .form(&[
@@ -1463,30 +1508,50 @@ impl Discord {
             ])
             .send()
             .await
-        else {
-            return false;
-        };
+            .map_err(|e| format!("token grant: {}", describe(e)))?;
         if !resp.status().is_success() {
-            return false;
+            let status = resp.status().as_u16();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(format!(
+                "token grant: HTTP {status} {}",
+                oauth_error_code(&body)
+            ));
         }
-        let Ok(grant) = resp.json::<Grant>().await else {
-            return false;
-        };
-        let Ok(resp) = self
+        let grant = resp
+            .json::<Grant>()
+            .await
+            .map_err(|e| format!("token grant: {}", describe(e)))?;
+        let resp = self
             .http
             .put(format!("{API_BASE}/applications/{client_id}/commands"))
             .header(AUTHORIZATION, format!("Bearer {}", grant.access_token))
             .json(commands)
             .send()
             .await
-        else {
-            return false;
-        };
-        resp.status().is_success()
+            .map_err(|e| format!("command update: {}", describe(e)))?;
+        if resp.status().is_success() {
+            return Ok(());
+        }
+        let status = resp.status().as_u16();
+        let body = resp.text().await.unwrap_or_default();
+        let code = serde_json::from_str::<Value>(&body)
+            .ok()
+            .and_then(|v| v.get("code").and_then(Value::as_u64));
+        Err(match code {
+            Some(code) => format!("command update: HTTP {status} code {code}"),
+            None => format!("command update: HTTP {status}"),
+        })
     }
 
     /// Every guild id the bot is a member of (paginated, 200 per page). Used to
     /// tell the user which of their servers are "ready" vs need the bot added.
+    ///
+    /// Each page waits for room in the route's bucket ([`BucketPacer`]). At 459
+    /// servers a walk is four requests (three pages and the empty one that ends
+    /// it), more than Discord's bucket for this route holds, so before pacing
+    /// nearly every walk ran into a 429 and its ~1 s retry (the half-hourly
+    /// Top.gg walk logged one or two every time in November 2026), and each 429
+    /// also counts toward Cloudflare's invalid-request limit on our address.
     pub async fn bot_guild_ids(&self) -> Result<Vec<String>, AppError> {
         #[derive(Deserialize)]
         struct PartialGuild {
@@ -1497,7 +1562,16 @@ impl Discord {
                 Some(a) => format!("/users/@me/guilds?limit=200&after={a}"),
                 None => "/users/@me/guilds?limit=200".to_string(),
             };
-            let page: Vec<PartialGuild> = self.get_bot(&path).await?;
+            self.guilds_pace.ready().await;
+            let _permit = self
+                .bot_sem
+                .acquire()
+                .await
+                .map_err(|_| AppError::Internal("rate-limit semaphore closed".into()))?;
+            let (page, pause) = self
+                .get_json_paced::<Vec<PartialGuild>>(&path, &self.bot_auth, false)
+                .await?;
+            self.guilds_pace.note(pause);
             Ok(page.into_iter().map(|g| g.id).collect())
         })
         .await
@@ -1608,7 +1682,16 @@ impl Discord {
                 .await
                 .map_err(|e| body_error("bad token response", e));
         }
-        // A bad/expired code is the caller's problem, not ours.
+        // A bad/expired code is the caller's problem, not ours. Which problem
+        // goes to the log: a custom bot's wrong client secret (`invalid_client`)
+        // and an expired code (`invalid_grant`) read the same to the user.
+        let status = resp.status().as_u16();
+        let body = resp.text().await.unwrap_or_default();
+        tracing::info!(
+            status,
+            oauth_error = oauth_error_code(&body),
+            "Discord refused a code exchange"
+        );
         Err(AppError::Unauthorized(
             "Discord rejected the login (the code may have expired). Try again.".into(),
         ))
@@ -1686,6 +1769,19 @@ impl Discord {
         auth: &str,
         bearer: bool,
     ) -> Result<T, AppError> {
+        self.get_json_paced(path, auth, bearer)
+            .await
+            .map(|(value, _)| value)
+    }
+
+    /// [`Self::get_json`], also returning how long the route's bucket needs
+    /// before its next request ([`bucket_pause`]) when this one spent it.
+    async fn get_json_paced<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        auth: &str,
+        bearer: bool,
+    ) -> Result<(T, Option<Duration>), AppError> {
         let url = format!("{API_BASE}{path}");
         let resp = send_with_retry(self.http.get(&url).header(AUTHORIZATION, auth))
             .await
@@ -1693,9 +1789,18 @@ impl Discord {
 
         let status = resp.status();
         if status.is_success() {
+            let pause = bucket_pause(
+                resp.headers()
+                    .get("x-ratelimit-remaining")
+                    .and_then(|v| v.to_str().ok()),
+                resp.headers()
+                    .get("x-ratelimit-reset-after")
+                    .and_then(|v| v.to_str().ok()),
+            );
             return resp
                 .json::<T>()
                 .await
+                .map(|value| (value, pause))
                 .map_err(|e| body_error("unexpected response from Discord", e));
         }
 
@@ -2016,6 +2121,35 @@ pub(crate) fn describe(e: reqwest::Error) -> String {
         out = out.chars().take(MAX_CAUSE_CHARS).collect::<String>() + "…";
     }
     out
+}
+
+/// The `error` of an OAuth2 error body (RFC 6749 §5.2), for a log line:
+/// `invalid_client` is a wrong client secret, `invalid_grant` an expired or
+/// reused code (or a redirect URI that doesn't match the one the code was
+/// issued for), `invalid_scope` an app that may not ask for that scope.
+/// Allow-listed, so nothing but these fixed words can reach a log.
+pub(crate) fn oauth_error_code(body: &str) -> &'static str {
+    const CODES: [&str; 9] = [
+        "invalid_request",
+        "invalid_client",
+        "invalid_grant",
+        "unauthorized_client",
+        "unsupported_grant_type",
+        "invalid_scope",
+        "access_denied",
+        "server_error",
+        "temporarily_unavailable",
+    ];
+    let error = serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_string));
+    match error {
+        Some(e) => CODES
+            .into_iter()
+            .find(|c| *c == e)
+            .unwrap_or("unrecognised OAuth error"),
+        None => "no OAuth error",
+    }
 }
 
 /// A transport failure reaching Discord, as the `AppError` it pages (or not) as.
@@ -2433,6 +2567,59 @@ mod tests {
         assert_eq!(bucket_pause(None, Some("1.5")), None);
         assert_eq!(bucket_pause(Some("0"), None), None);
         assert_eq!(bucket_pause(Some("0"), Some("soon")), None);
+    }
+
+    /// A failed code exchange or grant names Discord's reason in the log, and
+    /// only ever as one of the fixed RFC 6749 words.
+    #[test]
+    fn an_oauth_refusal_is_named_by_its_fixed_error_word() {
+        assert_eq!(
+            oauth_error_code(r#"{"error": "invalid_client"}"#),
+            "invalid_client"
+        );
+        assert_eq!(
+            oauth_error_code(
+                r#"{"error": "invalid_grant", "error_description": "Invalid \"code\" in request."}"#
+            ),
+            "invalid_grant"
+        );
+        assert_eq!(
+            oauth_error_code(r#"{"error": "x\nINFO forged line"}"#),
+            "unrecognised OAuth error"
+        );
+        assert_eq!(oauth_error_code("<html>busy</html>"), "no OAuth error");
+        assert_eq!(oauth_error_code(""), "no OAuth error");
+    }
+
+    /// The guild walk's next page waits out a bucket the last page spent,
+    /// rather than going out into a 429.
+    #[tokio::test(start_paused = true)]
+    async fn a_spent_bucket_holds_the_next_request_until_it_resets() {
+        let pacer = BucketPacer::default();
+        let start = tokio::time::Instant::now();
+        pacer.ready().await;
+        assert_eq!(start.elapsed(), Duration::ZERO, "a fresh bucket has room");
+
+        pacer.note(Some(Duration::from_millis(1050)));
+        pacer.ready().await;
+        assert_eq!(start.elapsed(), Duration::from_millis(1050));
+
+        // Room left after that request: the next one goes straight out.
+        pacer.note(None);
+        let before = tokio::time::Instant::now();
+        pacer.ready().await;
+        assert_eq!(before.elapsed(), Duration::ZERO);
+    }
+
+    /// A bucket that resets far in the future is left to the 429 retry, which
+    /// already refuses to hold a caller that long.
+    #[tokio::test(start_paused = true)]
+    async fn the_pacer_never_holds_a_request_longer_than_a_retry_would() {
+        let pacer = BucketPacer::default();
+        pacer.note(Some(Duration::from_secs(600)));
+        let start = tokio::time::Instant::now();
+        pacer.ready().await;
+        assert_eq!(start.elapsed(), MAX_RETRY_WAIT);
     }
 
     #[test]

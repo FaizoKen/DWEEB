@@ -3201,6 +3201,32 @@ plus 9 interaction-plugin crates) and an embedded Discord Activity (collaborativ
   `content_scan_metadata`) is stripped on export by all four lists; the Activity SDK uses no
   renamed participants call; no flow touches pins, guild creation, or Get Current User Guilds'
   large-sharding `shard` param.
+- **Production log audit 2026-12-02 — what it changed; don't regress it.** Prod was healthy
+  going in: one page in the week (an unattributable Safari `Load failed`, `frames=none`, empty
+  stack, which pages by the "Failed to fetch" rule), no dispatcher dial failure since keep-warm,
+  no host DNS stall since the resolver fix, Gatus green. (1) **The bot's server list is paced and
+  served warm** (`bot_guilds.rs`, `BucketPacer` in discord.rs). At 459 servers the walk is four
+  requests (three pages plus the empty one that ends it), more than Discord's `/users/@me/guilds`
+  bucket holds, so nearly every walk took a 429 and a ~1 s retry: ~150 rate-limit warnings a day,
+  940 of them inside `GET /api/guilds` from 11-20 to 12-02, each one a server list waiting a
+  second. Now each page waits out `X-RateLimit-Remaining: 0` / `Reset-After` before the next, and
+  a read that misses the 60 s cache is answered from the last walk (≤1 h old) while one
+  background walk refreshes it. Only a cold process or `?fresh=true` (sent after a bot add) waits.
+  A failed walk falls back to a ≤24 h snapshot instead of an empty set, which told users the bot
+  was in none of their servers. The Top.gg poster walks through the same single-flight gate
+  (`refresh_bot_guilds`), so its half-hourly walk keeps the snapshot fresh and never runs beside a
+  picker's. The bot-present answer is an annotation, never a grant, which is what makes serving
+  it stale safe. After this ships, a `route=/users/@me/guilds` 429 left in the log is a *user*
+  token's, which says something new. (2) **A Modal Form whose destination webhook is gone says
+  so** (`classify_forward_refusal`): 404 `10015` or a 401 tells the member the destination was
+  removed and to tell staff, where it used to ask them to retry a form that fails every time;
+  anything else stays "try again in a moment". (3) **Failures that logged no reason now name it:**
+  a custom app's command install/clear gives the step plus Discord's status and OAuth error word
+  or JSON code (`oauth_error_code` is an allow-list, so a body can't forge a log line), a refused
+  code exchange logs its OAuth error at info (a custom bot's wrong secret is `invalid_client`),
+  and Tickets' `discord refused a request` names the route shape (allow-listed like the proxy's
+  `route_shape`: an interaction follow-up path carries its token). A third of November's
+  custom-app installs had failed with nothing to say why.
 
 ## CI
 
