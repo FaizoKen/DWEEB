@@ -276,7 +276,7 @@ async fn handle_modal_submit(state: &AppState, interaction: &discord::Interactio
 
     // `with_components=true` is required for Discord to respect the V2
     // components on the execute (without it they're silently dropped).
-    let forwarded_ok = match state
+    let failure = match state
         .http
         .post(&cfg.forward_webhook)
         .query(&[("with_components", "true")])
@@ -284,10 +284,18 @@ async fn handle_modal_submit(state: &AppState, interaction: &discord::Interactio
         .send()
         .await
     {
-        Ok(resp) if resp.status().is_success() => true,
+        Ok(resp) if resp.status().is_success() => None,
         Ok(resp) => {
-            tracing::warn!(status = %resp.status(), "forward webhook returned non-2xx");
-            false
+            let status = resp.status().as_u16();
+            let body = resp.text().await.unwrap_or_default();
+            let failure = classify_forward_refusal(status, &body);
+            tracing::warn!(
+                form = %id,
+                status,
+                ?failure,
+                "forward webhook returned non-2xx"
+            );
+            Some(failure)
         }
         Err(e) => {
             let kind = if e.is_timeout() {
@@ -297,8 +305,8 @@ async fn handle_modal_submit(state: &AppState, interaction: &discord::Interactio
             } else {
                 "transport"
             };
-            tracing::warn!(kind, "forward webhook failed");
-            false
+            tracing::warn!(form = %id, kind, "forward webhook failed");
+            Some(ForwardFailure::Transient)
         }
     };
 
@@ -306,20 +314,56 @@ async fn handle_modal_submit(state: &AppState, interaction: &discord::Interactio
     // sending the configured "thanks, recorded" reply, which would silently
     // swallow the submission. The one-per-person claim is given back, so
     // trying again is safe and honest.
-    if !forwarded_ok {
+    if let Some(failure) = failure {
         if let Some(uid) = claimed {
             if let Err(e) = state.store.release_submission(id, uid) {
                 tracing::warn!(error = %e, "release submission");
             }
         }
-        return Json(discord::ephemeral_text(
-            "\u{26A0}\u{FE0F} Your answers couldn't be delivered just now, so nothing was \
-             recorded — please submit the form again in a moment.",
-        ))
-        .into_response();
+        return Json(discord::ephemeral_text(failure.member_notice())).into_response();
     }
 
     Json(discord::build_reply(&cfg.reply)).into_response()
+}
+
+/// Why a forward to the form's destination webhook didn't land.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ForwardFailure {
+    /// The webhook no longer exists (deleted, or its token reset). Every
+    /// submission fails the same way until staff point the form at a new one,
+    /// so "try again in a moment" only sends the member round a loop.
+    Gone,
+    /// Anything else: Discord busy, a timeout, a refused body.
+    Transient,
+}
+
+impl ForwardFailure {
+    fn member_notice(self) -> &'static str {
+        match self {
+            ForwardFailure::Gone => {
+                "\u{26A0}\u{FE0F} Your answers couldn't be delivered: the channel this form \
+                 sends them to has been removed, so nothing was recorded. Please let the \
+                 server's staff know."
+            }
+            ForwardFailure::Transient => {
+                "\u{26A0}\u{FE0F} Your answers couldn't be delivered just now, so nothing was \
+                 recorded — please submit the form again in a moment."
+            }
+        }
+    }
+}
+
+/// Read Discord's refusal of a webhook execute: `404 Unknown Webhook` (10015)
+/// is a deleted webhook, and a `401` is a webhook whose token was reset
+/// (50027 Invalid Webhook Token). Both are permanent; nothing else is.
+fn classify_forward_refusal(status: u16, body: &str) -> ForwardFailure {
+    let code = serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|v| v.get("code").and_then(Value::as_u64));
+    match (status, code) {
+        (404, Some(10015)) | (401, _) => ForwardFailure::Gone,
+        _ => ForwardFailure::Transient,
+    }
 }
 
 // ── helpers ──────────────────────────────────────────────────────────────────
@@ -383,6 +427,14 @@ mod tests {
     /// A forward destination that counts what it receives and answers with
     /// `status`, plus the plugin state pointing a one-response form at it.
     async fn form_forwarding_to(status: StatusCode) -> (AppState, Arc<AtomicUsize>) {
+        form_answered_with(status, "").await
+    }
+
+    /// [`form_forwarding_to`], with the destination answering `body` too.
+    async fn form_answered_with(
+        status: StatusCode,
+        body: &'static str,
+    ) -> (AppState, Arc<AtomicUsize>) {
         let forwards = Arc::new(AtomicUsize::new(0));
         let counter = forwards.clone();
         let capture = axum::Router::new().route(
@@ -391,7 +443,7 @@ mod tests {
                 let counter = counter.clone();
                 async move {
                     counter.fetch_add(1, Ordering::SeqCst);
-                    status
+                    (status, body)
                 }
             }),
         );
@@ -514,5 +566,49 @@ mod tests {
         // …and trying again really does try again.
         let _ = handle_modal_submit(&state, &submit()).await;
         assert_eq!(forwards.load(Ordering::SeqCst), 2);
+    }
+
+    /// A deleted destination isn't "just now": the member is told the form
+    /// can't deliver and to tell staff, instead of being sent to retry a form
+    /// that fails the same way every time.
+    #[tokio::test]
+    async fn a_deleted_destination_says_so_instead_of_asking_for_a_retry() {
+        let (state, forwards) = form_answered_with(
+            StatusCode::NOT_FOUND,
+            r#"{"message": "Unknown Webhook", "code": 10015}"#,
+        )
+        .await;
+        let reply = reply_text(handle_modal_submit(&state, &submit()).await).await;
+        assert!(reply.contains("has been removed"), "{reply}");
+        assert!(reply.contains("staff"), "{reply}");
+        assert!(!reply.contains("in a moment"), "{reply}");
+        assert_eq!(forwards.load(Ordering::SeqCst), 1);
+        // Nothing was recorded, so the one response stays theirs.
+        assert!(!state.store.has_submitted("inst", "42").unwrap());
+    }
+
+    #[test]
+    fn only_a_gone_webhook_reads_as_permanent() {
+        use ForwardFailure::*;
+        let unknown = r#"{"message": "Unknown Webhook", "code": 10015}"#;
+        assert_eq!(classify_forward_refusal(404, unknown), Gone);
+        assert_eq!(
+            classify_forward_refusal(401, r#"{"code": 50027}"#),
+            Gone,
+            "a reset token"
+        );
+        // A 404 that isn't Discord's Unknown Webhook (a proxy's page, another
+        // code) and every other refusal stay retryable.
+        assert_eq!(classify_forward_refusal(404, "<html>"), Transient);
+        assert_eq!(
+            classify_forward_refusal(404, r#"{"code": 10003}"#),
+            Transient
+        );
+        assert_eq!(classify_forward_refusal(429, ""), Transient);
+        assert_eq!(classify_forward_refusal(500, unknown), Transient);
+        assert_eq!(
+            classify_forward_refusal(400, r#"{"code": 50035}"#),
+            Transient
+        );
     }
 }
