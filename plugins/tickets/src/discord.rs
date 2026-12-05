@@ -35,6 +35,8 @@ const COMPONENT_BUTTON: u8 = 2;
 const COMPONENT_TEXT_INPUT: u8 = 4;
 const COMPONENT_USER_SELECT: u8 = 5;
 const COMPONENT_TEXT_DISPLAY: u8 = 10;
+const COMPONENT_SEPARATOR: u8 = 14;
+const COMPONENT_CONTAINER: u8 = 17;
 const TEXT_INPUT_SHORT: u8 = 1;
 const TEXT_INPUT_PARAGRAPH: u8 = 2;
 const BUTTON_PRIMARY: u8 = 1;
@@ -1297,6 +1299,157 @@ pub fn close_log(ticket: &Ticket, closer_id: &str, reason: &str, now_ms: i64) ->
     clamp(&line, MAX_CONTENT)
 }
 
+/// What a transcript's history held, for the close card's last line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TranscriptStats {
+    /// Messages, not counting system lines (a pin, a rename).
+    pub messages: usize,
+    /// Different people who wrote, apps left out.
+    pub people: usize,
+    /// More history existed than was read.
+    pub truncated: bool,
+}
+
+/// A closed ticket's card: Discord's own neutral grey, so a log full of
+/// closes reads as routine rather than alarming.
+const CLOSED_ACCENT: u32 = 0x80848e;
+
+fn text_display(content: String) -> Value {
+    json!({ "type": COMPONENT_TEXT_DISPLAY, "content": content })
+}
+
+fn small_divider() -> Value {
+    json!({ "type": COMPONENT_SEPARATOR, "divider": true, "spacing": 1 })
+}
+
+/// The reason in a block quote: whoever typed it, it can't pass for the
+/// card's own lines.
+fn reason_display(reason: &str) -> Option<Value> {
+    let reason = reason.trim();
+    (!reason.is_empty()).then(|| text_display(format!("**Reason**\n>>> {}", clamp(reason, 1500))))
+}
+
+fn count_of(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+fn stats_line(s: TranscriptStats) -> String {
+    let messages = if s.truncated {
+        format!("The last {} messages", s.messages)
+    } else {
+        count_of(s.messages, "message", "messages")
+    };
+    format!(
+        "-# \u{1F4AC} {messages} from {}",
+        count_of(s.people, "person", "people")
+    )
+}
+
+fn card(parts: Vec<Value>) -> Value {
+    json!({
+        "flags": FLAG_IS_COMPONENTS_V2,
+        "components": [{
+            "type": COMPONENT_CONTAINER,
+            "accent_color": CLOSED_ACCENT,
+            "components": parts,
+        }],
+        "allowed_mentions": { "parse": [] },
+    })
+}
+
+/// The close record in the log channel: a card staff read at a glance — who
+/// opened the ticket and when, who closed it, how long it was open, who
+/// claimed it, why — with the transcript, when there is one, in a thread
+/// started on it. Mentions show as names and ping nobody; times show in each
+/// reader's own time zone.
+pub fn close_card(
+    ticket: &Ticket,
+    closer_id: &str,
+    reason: &str,
+    now_ms: i64,
+    stats: Option<TranscriptStats>,
+) -> Value {
+    let mut title = format!("### \u{1F512} Ticket #{:04} closed", ticket.number);
+    if !ticket.topic.trim().is_empty() {
+        title.push_str(&format!(
+            "\n-# {}",
+            escape_markdown(&clamp(ticket.topic.trim(), 100))
+        ));
+    }
+    let mut facts = format!(
+        "**Opened by** <@{}> · <t:{}:f>\n**Closed by** <@{closer_id}> · <t:{}:f>\n**Open for** {}",
+        ticket.opener_id,
+        ticket.created_at.div_euclid(1000),
+        now_ms.div_euclid(1000),
+        crate::timefmt::humanize_ms(now_ms - ticket.created_at)
+    );
+    if let Some(by) = &ticket.claimed_by {
+        facts.push_str(&format!("\n**Claimed by** <@{by}>"));
+    }
+    let mut parts = vec![text_display(title), text_display(facts)];
+    parts.extend(reason_display(reason));
+    if let Some(stats) = stats {
+        parts.push(small_divider());
+        parts.push(text_display(stats_line(stats)));
+    }
+    card(parts)
+}
+
+/// What the opener gets by DM ahead of the conversation itself: which ticket,
+/// where, closed by whom and why. Names rather than mentions — a DM has no
+/// server to look a mention up in.
+pub fn opener_close_card(
+    ticket: &Ticket,
+    guild_name: &str,
+    closer_name: &str,
+    reason: &str,
+    now_ms: i64,
+) -> Value {
+    let mut title = format!("### \u{1F512} Your ticket #{:04} was closed", ticket.number);
+    let place: Vec<String> = [guild_name, ticket.topic.as_str()]
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| escape_markdown(&clamp(s, 100)))
+        .collect();
+    if !place.is_empty() {
+        title.push_str(&format!("\n-# {}", place.join(" · ")));
+    }
+    let facts = format!(
+        "**Closed by** {} · <t:{}:f>\n**Open for** {}",
+        escape_markdown(&clamp(closer_name, 100)),
+        now_ms.div_euclid(1000),
+        crate::timefmt::humanize_ms(now_ms - ticket.created_at)
+    );
+    let mut parts = vec![text_display(title), text_display(facts)];
+    parts.extend(reason_display(reason));
+    parts.push(small_divider());
+    parts.push(text_display(
+        "-# Here's a copy of the conversation, oldest first.".into(),
+    ));
+    card(parts)
+}
+
+/// Backslash-escape what Discord's markdown would act on, so a name or label
+/// shows exactly as typed: a display name like `**x**` stays literal, and none
+/// can open a link, a code span, a mention or a heading. A line break becomes
+/// a space — it would end the header the name sits in.
+pub fn escape_markdown(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for c in s.chars() {
+        match c {
+            '\\' | '*' | '_' | '~' | '|' | '`' | '[' | ']' | '(' | ')' | '<' | '>' | '#' | '-'
+            | '@' => {
+                out.push('\\');
+                out.push(c);
+            }
+            '\n' | '\r' => out.push(' '),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 pub fn reopen_log(ticket: &Ticket, actor_id: &str) -> String {
     format!(
         "\u{1F513} **#{:04}** reopened by <@{actor_id}> \u{2192} <#{}>",
@@ -1674,6 +1827,7 @@ mod tests {
             claim_enabled: true,
             transcripts: true,
             transcript_dm: false,
+            transcript_file: false,
             max_open_per_user: 1,
             cooldown_secs: 30,
             response: ResponseDef::default(),

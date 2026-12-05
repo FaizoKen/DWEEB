@@ -220,13 +220,18 @@ pub struct InstanceConfig {
     /// Whether staff get a Claim button to take ownership of a ticket.
     #[serde(default = "default_true")]
     pub claim_enabled: bool,
-    /// Best-effort HTML transcript filed on close.
+    /// File a transcript on close: the conversation, readable in Discord, in a
+    /// thread under the close card in the log channel (see `replay.rs`).
     #[serde(default = "default_true")]
     pub transcripts: bool,
-    /// Also DM the transcript to the ticket's opener (best-effort — members can
-    /// have DMs from server members turned off).
+    /// Also send the transcript to the ticket's opener by DM (best-effort —
+    /// members can have DMs from server members turned off).
     #[serde(default)]
     pub transcript_dm: bool,
+    /// Also attach the transcript as an HTML file, to keep or share outside
+    /// Discord. A ticket too long to post in full gets one regardless.
+    #[serde(default)]
+    pub transcript_file: bool,
 
     /// Most open tickets one member may hold from this panel at once. 0 ⇒ no cap.
     #[serde(default = "default_max_open")]

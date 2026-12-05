@@ -304,6 +304,14 @@ pub struct ChannelView {
     /// missing server-wide is reported once, in `bot_missing_required` /
     /// `bot_missing_optional`, not flagged on every channel.
     pub bot_missing: Vec<&'static str>,
+    /// Text channels only, as the log channel: what the bot lacks here to
+    /// file a transcript as a thread under its close card
+    /// ([`perms::TRANSCRIPT_THREAD_BITS`]), counting a server-wide gap too —
+    /// the UI shows it for the picked log channel alone, and allowing the
+    /// bits in that channel's permissions fixes either. Without them a
+    /// transcript is uploaded as a file instead.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub transcript_missing: Vec<&'static str>,
     /// Text channels only — what thread mode needs to know about this one as
     /// the place ticket threads open in.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -957,6 +965,86 @@ impl Discord {
             .unwrap_or_default())
     }
 
+    /// Post one of a run of messages into one channel (a transcript), then
+    /// wait out the channel's bucket when Discord says it's spent — so a long
+    /// run paces itself instead of collecting 429s, which count toward
+    /// Cloudflare's invalid-request ban on the shared IP.
+    pub async fn post_message_paced(
+        &self,
+        channel_id: &str,
+        payload: &Value,
+    ) -> Result<String, RestError> {
+        let url = self.url(&format!("/channels/{channel_id}/messages"));
+        let resp = self
+            .send(
+                || {
+                    self.http
+                        .post(&url)
+                        .header("Authorization", self.auth())
+                        .json(payload)
+                },
+                Replay::OnlyIfUntouched,
+                BACKGROUND_TIMEOUT,
+            )
+            .await?;
+        let wait = bucket_wait(resp.headers());
+        #[derive(Deserialize)]
+        struct Posted {
+            #[serde(default)]
+            id: String,
+        }
+        let id = resp
+            .json::<Posted>()
+            .await
+            .map(|p| p.id)
+            .unwrap_or_default();
+        if let Some(wait) = wait {
+            tokio::time::sleep(wait).await;
+        }
+        Ok(id)
+    }
+
+    /// Start a public thread on a message (`POST …/messages/{id}/threads`)
+    /// and return its id — how a transcript hangs under its close card. In
+    /// an announcement channel Discord makes it an announcement thread, which
+    /// reads the same. It archives itself after an hour without posts, a
+    /// backstop for the archive the transcript asks for when it's done.
+    /// Needs Create Public Threads in the channel.
+    pub async fn start_thread(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+        name: &str,
+    ) -> Result<String, RestError> {
+        let body = serde_json::json!({
+            "name": clamp(name, 100),
+            "auto_archive_duration": 60,
+        });
+        let url = self.url(&format!(
+            "/channels/{channel_id}/messages/{message_id}/threads"
+        ));
+        let resp = self
+            .send(
+                || {
+                    self.http
+                        .post(&url)
+                        .header("Authorization", self.auth())
+                        .json(&body)
+                },
+                Replay::OnlyIfUntouched,
+                BACKGROUND_TIMEOUT,
+            )
+            .await?;
+        #[derive(Deserialize)]
+        struct Created {
+            id: String,
+        }
+        resp.json::<Created>()
+            .await
+            .map(|c| c.id)
+            .map_err(|_| RestError::Busy)
+    }
+
     /// Edit one of the bot's own messages (retiring stale controls).
     pub async fn edit_message(
         &self,
@@ -1334,6 +1422,7 @@ pub fn preflight(
                 position: c.position,
                 parent_id: None,
                 bot_missing: perms::missing(here, perms::CATEGORY_BITS & base, Scope::Category),
+                transcript_missing: Vec::new(),
                 threads: None,
             }),
             CHANNEL_GUILD_TEXT | CHANNEL_GUILD_ANNOUNCEMENT => {
@@ -1384,6 +1473,11 @@ pub fn preflight(
                     position: c.position,
                     parent_id: c.parent_id.clone(),
                     bot_missing: perms::missing(here, perms::LOG_BITS & base, Scope::Channel),
+                    transcript_missing: perms::missing(
+                        here,
+                        perms::TRANSCRIPT_THREAD_BITS,
+                        Scope::Channel,
+                    ),
                     threads,
                 });
             }
@@ -1518,6 +1612,29 @@ fn system_description(kind: u8) -> &'static str {
         46 => "a poll ended",
         _ => "system message",
     }
+}
+
+/// The longest a paced post waits for its bucket to refill. Discord's
+/// per-channel message bucket resets within a few seconds.
+const MAX_BUCKET_WAIT: Duration = Duration::from_secs(6);
+
+/// How long to wait before the next request in this bucket: its reset when
+/// the response says none are left, else nothing.
+fn bucket_wait(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let header = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+    };
+    if header("x-ratelimit-remaining")? != "0" {
+        return None;
+    }
+    let secs = header("x-ratelimit-reset-after")?.parse::<f64>().ok()?;
+    if !secs.is_finite() || secs <= 0.0 {
+        return None;
+    }
+    Some(Duration::from_secs_f64(secs).min(MAX_BUCKET_WAIT))
 }
 
 /// How long a 429 asks us to wait: the JSON `retry_after` (seconds, may be

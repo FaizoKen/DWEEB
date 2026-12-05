@@ -195,7 +195,7 @@ export const FEATURES: FeatureSeo[] = [
       "An optional intake form so members arrive with the details you need",
       "A private channel or a private thread per ticket, where they open, and which staff roles can see them",
       "Staff claim, so it's clear who's handling each ticket",
-      "Close with a saved transcript for your records",
+      "Close with a transcript your staff can read right in Discord",
     ],
     whenToUse: [
       "Running a support or help-desk channel",
@@ -217,7 +217,7 @@ export const FEATURES: FeatureSeo[] = [
       },
       {
         q: "Is a transcript saved when a ticket closes?",
-        a: "Yes. When a ticket closes, Tickets can file an HTML transcript of the conversation, including what members and staff wrote and their attachments, to your log channel and DM a copy to the member who opened it, so you keep a record after the channel is gone.",
+        a: "Yes. When a ticket closes, Tickets posts a close card in your log channel and puts the whole conversation, what members and staff wrote and links to their files, in a thread under it, so staff read it right in Discord with nothing to download, even after the channel is gone. It can also send the member who opened the ticket a copy by DM, and attach an HTML file you can keep.",
       },
     ],
     keywords: [
@@ -981,7 +981,9 @@ export function resolveAllFeatures(): ResolvedFeature[] {
  *  conversation's text (it needs Discord's Message Content intent).
  *  2026-10-22: Discord granted that intent, so the answer promises the
  *  conversation again.
- *  2026-10-23: the ticket bot can open private threads instead of channels. */
-export const FEATURES_LASTMOD = "2026-11-22";
+ *  2026-10-23: the ticket bot can open private threads instead of channels.
+ *  2026-12-05: the ticket bot's transcript is read in a thread in Discord, not
+ *  a downloaded HTML file. */
+export const FEATURES_LASTMOD = "2026-12-05";
 
 export { ACCENT_BLURPLE };

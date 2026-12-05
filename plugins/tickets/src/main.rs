@@ -22,6 +22,7 @@ mod discord;
 #[cfg(test)]
 mod flow_tests;
 mod perms;
+mod replay;
 mod rest;
 mod routes;
 mod store;

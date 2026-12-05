@@ -44,6 +44,9 @@ pub const MENTION_EVERYONE: u64 = 1 << 17;
 pub const MANAGE_ROLES: u64 = 1 << 28;
 /// Delete, lock and archive threads, and see every private thread.
 pub const MANAGE_THREADS: u64 = 1 << 34;
+/// Start a thread anyone who sees the channel can read — how a closed
+/// ticket's conversation is filed under its close card in the log channel.
+pub const CREATE_PUBLIC_THREADS: u64 = 1 << 35;
 pub const CREATE_PRIVATE_THREADS: u64 = 1 << 36;
 /// What talking in a thread takes — `SEND_MESSAGES` has no effect there.
 pub const SEND_MESSAGES_IN_THREADS: u64 = 1 << 38;
@@ -120,6 +123,10 @@ pub const OPTIONAL_SERVER_BITS: u64 = EMBED_LINKS | ATTACH_FILES | ADD_REACTIONS
 pub const CATEGORY_BITS: u64 = VIEW_CHANNEL | MANAGE_CHANNELS | MANAGE_ROLES;
 /// In the log channel the bot posts open/close lines and uploads transcripts.
 pub const LOG_BITS: u64 = VIEW_CHANNEL | SEND_MESSAGES | ATTACH_FILES;
+/// What a transcript needs in the log channel on top of [`LOG_BITS`] to be
+/// read right there in Discord: a thread started on the close card, and
+/// posting in it. Without them a transcript falls back to an HTML file.
+pub const TRANSCRIPT_THREAD_BITS: u64 = CREATE_PUBLIC_THREADS | SEND_MESSAGES_IN_THREADS;
 
 /// What the bot needs in the channel a thread-mode panel opens its tickets
 /// in: see it, read it back, make a private thread, talk in it — and Manage
@@ -228,6 +235,7 @@ pub fn missing(have: u64, wanted: u64, scope: Scope) -> Vec<&'static str> {
             (EMBED_LINKS, _) => "Embed Links",
             (ADD_REACTIONS, _) => "Add Reactions",
             (CREATE_INSTANT_INVITE, _) => "Create Invite",
+            (CREATE_PUBLIC_THREADS, _) => "Create Public Threads",
             (CREATE_PRIVATE_THREADS, _) => "Create Private Threads",
             (SEND_MESSAGES_IN_THREADS, _) => "Send Messages in Threads",
             (MANAGE_THREADS, _) => "Manage Threads",
@@ -235,13 +243,14 @@ pub fn missing(have: u64, wanted: u64, scope: Scope) -> Vec<&'static str> {
             _ => "an unnamed permission",
         }
     };
-    const ORDER: [u64; 13] = [
+    const ORDER: [u64; 14] = [
         VIEW_CHANNEL,
         SEND_MESSAGES,
         SEND_MESSAGES_IN_THREADS,
         READ_MESSAGE_HISTORY,
         MANAGE_CHANNELS,
         MANAGE_ROLES,
+        CREATE_PUBLIC_THREADS,
         CREATE_PRIVATE_THREADS,
         MANAGE_THREADS,
         ATTACH_FILES,

@@ -1045,6 +1045,38 @@ plus 9 interaction-plugin crates) and an embedded Discord Activity (collaborativ
   a server invited earlier fixes it with one re-add. Guarded by the thread tests at the end of
   `flow_tests.rs` (the fake refuses edits in archived threads and lock changes without Manage
   Threads, so a mis-ordered flow fails there).
+- **A ticket transcript is read in Discord, never downloaded first** (2026-12-05, maintainer:
+  the HTML file "is not beginner friendly" — Discord shows an `.html` attachment as raw source
+  on desktop and as a download on a phone). On close the log channel gets a **close card**
+  (`discord::close_card`, CV2 container: opener, closer, `<t:…:f>` times, open-for, claimer,
+  quoted reason, "N messages from M people") and the bot **starts a public thread on it**
+  (`POST …/messages/{id}/threads`, `auto_archive_duration: 60` as a backstop) holding the
+  conversation as Components V2 posts (`replay.rs`), then locks + archives it (archive alone
+  without Manage Threads). The opener's DM (`transcript_dm`) is `opener_close_card` then the
+  same conversation with mentions written out as names (a DM has no server to resolve
+  `<@&role>`/`<#channel>` in). The HTML (`transcript.rs`) is now only the copy to keep:
+  attached when the panel ticks `transcript_file` (default off), when the conversation runs
+  past `THREAD_POSTS_MAX` (25) / `DM_POSTS_MAX` (8) posts, or **beside the card** when no
+  thread could be made — whose note names the fix when it was a permission. Rules the replay
+  holds, each pinned in `replay.rs`'s tests: every post `allowed_mentions: {parse: []}`; each
+  person's text in a `>>> ` quote under their escaped name (`escape_markdown`), so a member
+  can't type a line that passes for staff; ≤ 3800 UTF-16 units and ≤ 30 Text Displays per post,
+  a long message split at line ends with a code fence closed and reopened across the split;
+  `<t:…:R>` rewritten to `:f` (a relative time is wrong in a record). Posts go out through
+  `post_message_paced`, which waits out `X-RateLimit-Remaining: 0` instead of collecting 429s.
+  **Needs Create Public Threads + Send Messages in Threads in the log channel**, which the bot
+  normally gets from `@everyone`'s defaults — Create Public Threads is deliberately *not* in
+  the invite union (changing the union means every server re-adding the bot); the pre-flight
+  reports them per text channel as `transcript_missing` and the settings page warns for the
+  picked log channel. A thread the bot made but can't post in is deleted (else archived) and
+  the file goes beside the card, so no empty "Transcript" thread is left. The Message Content
+  answers to Discord still hold: everything is posted into Discord, nothing is stored or logged
+  (`public/privacy.html` §5 says so). Residue, accepted: a deploy inside a long transcript's
+  posting (the drain is 8 s, a 25-post transcript paces for longer) cuts it short; links to
+  files shared in a **deleted** ticket stop working once Discord's signed URLs expire (the
+  replay says so). No deploy ordering: the config page ships inside the service, and a missing
+  `transcript_file` reads as off. Guarded by `replay::tests` and the transcript flow tests
+  (the fake Discord refuses any CV2 post Discord would).
 - **A plugin may only answer 5xx for its own faults — 5xx is the paging channel.**
   `TraceLayer::new_for_http()`'s default classifier reports every 5xx through `on_failure` at
   ERROR level, and `dweeb-alerts` forwards backend ERRORs to Discord. So a status code is an

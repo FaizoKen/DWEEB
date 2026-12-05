@@ -293,6 +293,7 @@ mod tests {
             claim_enabled: true,
             transcripts: false,
             transcript_dm: false,
+            transcript_file: false,
             max_open_per_user: 1,
             cooldown_secs: 30,
             response: ResponseDef::default(),

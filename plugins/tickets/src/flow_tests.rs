@@ -96,6 +96,12 @@ struct World {
     /// Interactions from a thread leave out its `thread_metadata`, so an
     /// archived thread is only found out when Discord refuses a call.
     hide_thread_metadata: bool,
+    /// Starting a thread on a message answers Missing Permissions — the bot
+    /// lacks Create Public Threads in that channel.
+    refuse_public_threads: bool,
+    /// Posting in a public thread answers Missing Permissions — the bot lacks
+    /// Send Messages in Threads there.
+    refuse_thread_posts: bool,
 }
 
 #[derive(Default, Clone)]
@@ -114,12 +120,66 @@ struct FakeChannel {
     locked: bool,
     /// What a thread was created with.
     invitable: Option<bool>,
+    /// The message a public thread was started on.
+    starter: Option<String>,
 }
 
 impl FakeChannel {
+    /// A private ticket thread (12) or a public transcript thread (11).
     fn is_thread(&self) -> bool {
-        self.kind == 12
+        matches!(self.kind, 11 | 12)
     }
+}
+
+/// Every piece of text a message shows: its `content`, and each Text
+/// Display's inside its components.
+fn shown_text(body: &Value) -> String {
+    fn walk(v: &Value, out: &mut Vec<String>) {
+        if let Some(text) = v.get("content").and_then(Value::as_str) {
+            out.push(text.to_string());
+        }
+        for c in v
+            .get("components")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            walk(c, out);
+        }
+    }
+    let mut out = Vec::new();
+    walk(body, &mut out);
+    out.join("\n")
+}
+
+/// What Discord refuses in a Components V2 message: a `content` beside the
+/// components, more than 40 components, more than 4000 characters of text
+/// (UTF-16 units), or an empty Text Display.
+fn bad_components_v2(body: &Value) -> bool {
+    fn walk(v: &Value, count: &mut usize, texts: &mut Vec<String>) {
+        for c in v
+            .get("components")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            *count += 1;
+            if let Some(text) = c.get("content").and_then(Value::as_str) {
+                texts.push(text.to_string());
+            }
+            walk(c, count, texts);
+        }
+    }
+    if body["flags"].as_u64().unwrap_or(0) & (1 << 15) == 0 {
+        return false;
+    }
+    let (mut count, mut texts) = (0, Vec::new());
+    walk(body, &mut count, &mut texts);
+    let units: usize = texts.iter().map(|t| t.encode_utf16().count()).sum();
+    body.get("content").is_some()
+        || count > 40
+        || units > 4000
+        || texts.iter().any(|t| t.trim().is_empty())
 }
 
 fn archived_thread() -> Response {
@@ -160,6 +220,32 @@ impl World {
 
     fn channel(&self, id: &str) -> &FakeChannel {
         self.channels.get(id).expect("no such channel")
+    }
+
+    /// The transcript thread started on a message in `channel`.
+    fn transcript_thread(&self, channel: &str) -> Option<(&String, &FakeChannel)> {
+        self.channels
+            .iter()
+            .find(|(_, c)| c.kind == 11 && c.parent.as_deref() == Some(channel))
+    }
+
+    /// Everything posted in a channel, in order.
+    fn text_in(&self, channel: &str) -> String {
+        self.channel(channel)
+            .messages
+            .iter()
+            .map(|m| shown_text(&m.body))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// The raw bodies of the files uploaded to a channel.
+    fn uploads_in(&self, channel: &str) -> Vec<String> {
+        self.channel(channel)
+            .messages
+            .iter()
+            .filter_map(|m| m.upload.clone())
+            .collect()
     }
 
     fn overwrite(&self, channel: &str, target: &str) -> Option<(u64, u64)> {
@@ -477,7 +563,46 @@ async fn fake_discord(
             }
             _ => unknown_channel(),
         },
+        ("POST", ["channels", parent, "messages", starter, "threads"]) => {
+            if w.refuse_public_threads {
+                return missing_permissions();
+            }
+            match w.channels.get(*parent) {
+                Some(c) if !c.deleted && c.messages.iter().any(|m| m.id == *starter) => {}
+                Some(c) if !c.deleted => {
+                    return discord_error(
+                        404,
+                        json!({ "message": "Unknown Message", "code": 10008 }),
+                    )
+                }
+                _ => return unknown_channel(),
+            }
+            let name = json_body["name"].as_str().unwrap_or_default().to_string();
+            assert!(
+                !name.is_empty() && name.chars().count() <= 100,
+                "a thread name Discord refuses: {name:?}"
+            );
+            let id = w.id();
+            w.channels.insert(
+                id.clone(),
+                FakeChannel {
+                    name,
+                    kind: 11,
+                    parent: Some(parent.to_string()),
+                    members: vec![BOT.into()],
+                    starter: Some(starter.to_string()),
+                    ..Default::default()
+                },
+            );
+            Json(json!({ "id": id, "type": 11 })).into_response()
+        }
         ("POST", ["channels", id, "messages"]) => {
+            if bad_components_v2(&json_body) {
+                return discord_error(
+                    400,
+                    json!({ "code": 50035, "message": "Invalid Form Body" }),
+                );
+            }
             let content = json_body["content"].as_str().unwrap_or_default();
             if let Some(needle) = &w.fail_posts_containing {
                 if content.contains(needle.as_str()) {
@@ -498,8 +623,12 @@ async fn fake_discord(
                 .and_then(|v| v.to_str().ok())
                 .is_some_and(|v| v.starts_with("multipart/"));
             let no_manage_threads = w.missing_bits & perms::MANAGE_THREADS != 0;
+            let refuse_thread_posts = w.refuse_thread_posts;
             match w.channels.get_mut(*id) {
                 Some(c) if !c.deleted => {
+                    if c.kind == 11 && refuse_thread_posts {
+                        return missing_permissions();
+                    }
                     if c.is_thread() {
                         // A locked thread takes posts from moderators only;
                         // an archived one wakes when a message is sent —
@@ -951,6 +1080,18 @@ impl Harness {
         panic!("condition never held");
     }
 
+    /// Wait for a close's records to land in full — they're filed after the
+    /// ticket is marked closed: the card, and the transcript thread on it,
+    /// finished and archived.
+    async fn transcript_filed(&self) {
+        self.eventually(|w| {
+            w.transcript_thread(LOG)
+                .filter(|(_, t)| t.archived)
+                .map(|_| ())
+        })
+        .await
+    }
+
     /// Poll the store until the ticket in `channel` reaches `status`.
     async fn status_becomes(&self, channel: &str, status: Status) {
         for _ in 0..250 {
@@ -1332,6 +1473,7 @@ async fn closing_deletes_after_filing_the_transcript() {
         .await;
     assert_eq!(close.body["type"], 5);
     h.status_becomes(&channel, Status::Closed).await;
+    h.transcript_filed().await;
 
     let w = h.world();
     let c = w.channel(&channel);
@@ -1341,18 +1483,32 @@ async fn closing_deletes_after_filing_the_transcript() {
         .as_str()
         .unwrap_or("")
         .contains("will be deleted")));
-    // The transcript was filed with the close line, and says honestly that
-    // the member's words couldn't be read.
-    let upload = w
-        .channel(LOG)
-        .messages
-        .iter()
-        .find_map(|m| m.upload.clone())
-        .expect("no transcript uploaded");
-    assert!(upload.contains("ticket-0001-transcript.html"));
-    assert!(upload.contains("closed by"));
-    assert!(upload.contains("Message Content"));
-    assert!(upload.contains("text not available"));
+    // The close card went to the log…
+    let card = w.channel(LOG).messages.last().unwrap();
+    let card_text = shown_text(&card.body);
+    assert!(card_text.contains("Ticket #0001 closed"), "{card_text}");
+    assert!(card_text.contains(&format!("**Closed by** <@{OPENER}>")));
+    assert!(
+        card_text.contains("3 messages from 1 person"),
+        "{card_text}"
+    );
+    assert_eq!(card.body["allowed_mentions"]["parse"], json!([]));
+    // …and the conversation into a thread on it, read right there in
+    // Discord, then left read-only.
+    let (thread_id, thread) = w.transcript_thread(LOG).expect("no transcript thread");
+    assert_eq!(thread.starter.as_deref(), Some(card.id.as_str()));
+    assert!(
+        thread.name.starts_with("Transcript #0001"),
+        "{}",
+        thread.name
+    );
+    assert!(thread.archived && thread.locked);
+    // It says honestly that the member's words couldn't be read.
+    let text = w.text_in(thread_id);
+    assert!(text.contains("Message Content"), "{text}");
+    assert!(text.contains("text not available"), "{text}");
+    // No file to download: the ticket was short and the panel didn't ask.
+    assert!(w.uploads_in(LOG).is_empty() && w.uploads_in(thread_id).is_empty());
 }
 
 #[tokio::test]
@@ -1407,14 +1563,16 @@ async fn two_closes_at_once_close_once() {
         second.body
     );
     h.status_becomes(&channel, Status::Closed).await;
-    let uploads = h
-        .world()
+    h.transcript_filed().await;
+    let w = h.world();
+    let cards = w
         .channel(LOG)
         .messages
         .iter()
-        .filter(|m| m.upload.is_some())
+        .filter(|m| shown_text(&m.body).contains("closed"))
         .count();
-    assert_eq!(uploads, 1);
+    assert_eq!(cards, 1);
+    assert_eq!(w.channels.values().filter(|c| c.kind == 11).count(), 1);
 }
 
 #[tokio::test]
@@ -1455,12 +1613,11 @@ async fn the_close_reason_modal_carries_the_reason_through() {
     )
     .await;
     h.status_becomes(&channel, Status::Closed).await;
-    let log = h.world().channel(LOG).messages[1].body["content"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let log = h
+        .eventually(|w| w.channel(LOG).messages.get(1).map(|m| shown_text(&m.body)))
+        .await;
     assert!(
-        log.contains("all sorted") && log.contains("closed by"),
+        log.contains(">>> all sorted") && log.contains("**Closed by**"),
         "{log}"
     );
 }
@@ -1838,13 +1995,28 @@ async fn transcripts_can_be_sent_to_the_opener() {
     h.status_becomes(&channel, Status::Closed).await;
     let dm = h
         .eventually(|w| {
-            w.channels
-                .get(&format!("dm-{OPENER}"))
-                .and_then(|c| c.messages.first())
-                .and_then(|m| m.upload.clone())
+            let c = w.channels.get(&format!("dm-{OPENER}"))?;
+            (c.messages.len() >= 2).then(|| {
+                c.messages
+                    .iter()
+                    .map(|m| (shown_text(&m.body), m.upload.is_some()))
+                    .collect::<Vec<_>>()
+            })
         })
         .await;
-    assert!(dm.contains("Test Server") && dm.contains("ticket-0001-transcript.html"));
+    // A card saying which ticket closed, then the conversation itself —
+    // mentions written out as names, since a DM has no server to look a
+    // role up in.
+    assert!(
+        dm[0].0.contains("Your ticket #0001 was closed"),
+        "{}",
+        dm[0].0
+    );
+    assert!(dm[0].0.contains("Test Server"), "{}", dm[0].0);
+    assert!(dm[1].0.contains("will help"), "{}", dm[1].0);
+    assert!(dm[1].0.contains("@Support"), "{}", dm[1].0);
+    assert!(!dm[1].0.contains("<@&"), "{}", dm[1].0);
+    assert!(dm.iter().all(|(_, upload)| !upload), "no file to download");
 }
 
 #[tokio::test]
@@ -1869,19 +2041,122 @@ async fn a_stale_intent_answer_never_mislabels_a_transcript() {
     h.click(&format!("tickets:close:{panel}"), &channel, &staff())
         .await;
     h.status_becomes(&channel, Status::Closed).await;
-    let upload = h
+    let text = h
         .eventually(|w| {
-            w.channel(LOG)
-                .messages
-                .iter()
-                .find_map(|m| m.upload.clone())
+            let (id, t) = w.transcript_thread(LOG)?;
+            t.archived.then(|| w.text_in(id))
         })
         .await;
-    assert!(upload.contains("my order never arrived"));
+    assert!(text.contains("my order never arrived"), "{text}");
     assert!(
-        !upload.contains("isn't in this transcript"),
+        !text.contains("can't be shown"),
         "the transcript claimed text was withheld while showing it"
     );
+}
+
+/// Close a fresh ticket from a panel saved with `overrides`, after `setup`
+/// has had its way with the world; returns the closed ticket's channel.
+async fn close_with(h: &Harness, overrides: Value, setup: impl FnOnce(&mut World, &str)) -> String {
+    let panel = h.panel(overrides).await;
+    h.world().message_content = true;
+    let channel = h.open(&panel, &opener()).await;
+    setup(&mut h.world(), &channel);
+    h.click(&format!("tickets:close:{panel}"), &channel, &staff())
+        .await;
+    h.status_becomes(&channel, Status::Closed).await;
+    channel
+}
+
+#[tokio::test]
+async fn a_log_channel_closed_to_threads_gets_the_file_and_the_fix() {
+    let h = Harness::start().await;
+    close_with(&h, json!({}), |w, _| w.refuse_public_threads = true).await;
+    let uploads = h
+        .eventually(|w| Some(w.uploads_in(LOG)).filter(|u| !u.is_empty()))
+        .await;
+    let w = h.world();
+    assert!(w.transcript_thread(LOG).is_none());
+    // The card first, then the file beside it — saying how to get the
+    // in-Discord transcript back.
+    assert!(shown_text(&w.channel(LOG).messages[1].body).contains("Ticket #0001 closed"));
+    assert_eq!(uploads.len(), 1);
+    assert!(uploads[0].contains("ticket-0001-transcript.html"));
+    assert!(uploads[0].contains("open it in any web browser"));
+    assert!(uploads[0].contains("Create Public Threads"));
+}
+
+#[tokio::test]
+async fn a_thread_the_bot_cant_post_in_is_taken_away() {
+    let h = Harness::start().await;
+    close_with(&h, json!({}), |w, _| w.refuse_thread_posts = true).await;
+    let uploads = h
+        .eventually(|w| Some(w.uploads_in(LOG)).filter(|u| !u.is_empty()))
+        .await;
+    let w = h.world();
+    // No empty "Transcript" thread left under the card: the file stands in.
+    assert!(w.channels.values().all(|c| c.kind != 11 || c.deleted));
+    assert!(uploads[0].contains("Send Messages in Threads"));
+}
+
+#[tokio::test]
+async fn a_long_ticket_shows_what_fits_and_attaches_the_rest() {
+    let h = Harness::start().await;
+    close_with(&h, json!({}), |w, channel| {
+        let c = w.channels.get_mut(channel).unwrap();
+        for i in 0..80u64 {
+            c.messages.push(FakeMessage {
+                id: format!("{}", 800_000_000_000_001_000 + i),
+                author: OPENER.into(),
+                body: json!({ "content": format!("{i} {}", "words ".repeat(500)) }),
+                ..Default::default()
+            });
+        }
+    })
+    .await;
+    let (thread, posts) = h
+        .eventually(|w| {
+            let (id, t) = w.transcript_thread(LOG)?;
+            t.archived.then(|| (id.clone(), t.messages.clone()))
+        })
+        .await;
+    // Every post is one Discord accepts (the fake refuses any other), the
+    // thread holds as many as a transcript may, and the whole conversation
+    // follows as a file.
+    assert_eq!(posts.len(), 26, "25 posts and the file");
+    let last = posts.last().unwrap();
+    let upload = last.upload.as_deref().expect("the file comes last");
+    assert!(upload.contains("too long to show here in full"));
+    assert!(upload.contains("ticket-0001-transcript.html"));
+    assert!(h.world().text_in(&thread).contains("0 words words"));
+}
+
+#[tokio::test]
+async fn a_panel_can_ask_for_the_file_too() {
+    let h = Harness::start().await;
+    close_with(&h, json!({ "transcript_file": true }), |_, _| {}).await;
+    let upload = h
+        .eventually(|w| {
+            let (id, t) = w.transcript_thread(LOG)?;
+            t.archived
+                .then(|| w.uploads_in(id))
+                .filter(|u| !u.is_empty())
+        })
+        .await;
+    assert!(upload[0].contains("A copy of this transcript to keep"));
+}
+
+#[tokio::test]
+async fn a_transcript_is_archived_even_when_it_cant_be_locked() {
+    let h = Harness::start().await;
+    // A server invited before the bot asked for Manage Threads.
+    close_with(&h, json!({}), |w, _| w.missing_bits = perms::MANAGE_THREADS).await;
+    let (archived, locked) = h
+        .eventually(|w| {
+            let (_, t) = w.transcript_thread(LOG)?;
+            t.archived.then_some((t.archived, t.locked))
+        })
+        .await;
+    assert!(archived && !locked);
 }
 
 #[tokio::test]
@@ -2578,6 +2853,7 @@ async fn closing_a_thread_ticket_files_the_transcript_and_deletes_the_thread() {
         .await;
     assert_eq!(close.body["type"], 5);
     h.status_becomes(&thread, Status::Closed).await;
+    h.transcript_filed().await;
     let w = h.world();
     let t = w.channel(&thread);
     assert!(t.deleted);
@@ -2585,13 +2861,9 @@ async fn closing_a_thread_ticket_files_the_transcript_and_deletes_the_thread() {
         .as_str()
         .unwrap_or("")
         .contains("This thread will be deleted")));
-    let upload = w
-        .channel(LOG)
-        .messages
-        .iter()
-        .find_map(|m| m.upload.clone())
-        .expect("no transcript uploaded");
-    assert!(upload.contains("ticket-0001-transcript.html"));
+    let (transcript, _) = w.transcript_thread(LOG).expect("no transcript thread");
+    let text = w.text_in(transcript);
+    assert!(text.contains("will help"), "{text}");
 }
 
 #[tokio::test]

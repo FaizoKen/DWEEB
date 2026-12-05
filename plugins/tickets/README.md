@@ -15,8 +15,9 @@ moderator in the loop to create it. When a Discord user clicks:
 
 Staff **claim** a ticket to take ownership (and release it), **add or remove
 people**, and **close** it (with an optional reason) to either delete the
-channel or lock it for the record. An **HTML transcript** is filed to your log
-channel — and, if you like, DMed to the opener — on the way out.
+channel or lock it for the record. On the way out a **close card** goes to your log
+channel with the whole conversation in a **thread under it**, read right there in
+Discord — and, if you like, a copy goes to the opener by DM.
 
 Classic uses: support desks, report intake, application reviews, modmail-style
 contact buttons, "talk to an admin" panels with per-topic routing.
@@ -46,7 +47,7 @@ Discord ─clicks─▶  POST /interactions
 | **Topic routing** | On a **string select** panel each option is a topic (Billing, Bug, …). DWEEB wires + locks the option values for you. Each topic can also send its tickets to **its own category** (thread mode: **its own channel**) and add **its own staff roles** (a Billing team that sees billing tickets only). |
 | **Staff handling** | Designated **staff roles** see every ticket. **Claim** assigns ownership so two people don't double up (**Unclaim** hands it back; a server manager can release anyone's). **Members** lets staff add or remove individual people. |
 | **Clean close** | **Close** asks for an optional reason (doubles as a confirmation). *Delete* mode tells everyone in the channel who closed it and why, counts down five seconds, files the records, and deletes. *Lock* mode keeps the channel read-only for everyone but staff, with **Reopen** / **Delete**. |
-| **Records** | A self-contained **HTML transcript** (up to the last 500 messages, with the ticket's details up top) in your **log channel**, optionally **DMed to the opener**, plus open / close / reopen / delete log lines. See [the Message Content caveat](#transcripts-and-the-message-content-intent). |
+| **Records** | A **close card** in your **log channel** (who opened it, who closed it, how long it was open, who claimed it, why) with the conversation — up to the last 500 messages — in a **thread under it**, readable on any device with nothing to download. Optionally a copy **by DM to the opener**, and a self-contained **HTML file** to keep. Plus open / reopen / delete log lines. See [how transcripts are filed](#how-a-transcript-is-filed) and [the Message Content caveat](#transcripts-and-the-message-content-intent). |
 | **Anti-spam** | A per-member **open-ticket limit** and a **cooldown**, enforced *before* a channel is ever created, atomically — a double-click is one ticket even with no limits set. A member at the limit is pointed at the ticket they already have. |
 | **Friendly setup** | Quick path = pick your staff role and Save; everything else has a sane default behind **Advanced options**. A permission pre-flight names the exact fix — server-wide, per category, per log channel — before you save. |
 
@@ -148,6 +149,31 @@ A ticket channel **deleted by hand** is noticed the next time its opener hits
 the open limit: their tickets' channels are checked, and a gone one stops
 counting — instead of holding them at the limit forever.
 
+## How a transcript is filed
+
+When a ticket closes with transcripts on, the log channel gets a **close card**
+and the bot starts a **thread on it** holding the conversation, oldest first,
+reposted as Components V2 messages ([`src/replay.rs`](src/replay.rs)): one block
+per run of messages from one person, under their name and the time (each reader
+sees their own time zone). Everything is posted with mentions switched off, so
+nobody is pinged, and each person's words sit in a block quote under their own
+name, so a member can't type a line that passes for staff. Once it's all in, the
+thread is locked (read-only) and archived, so it leaves the channel's thread list
+but stays one click away under the card.
+
+| Situation | What you get |
+|---|---|
+| Normal | Close card + transcript thread. |
+| The ticket is too long (over ~95,000 characters, 25 posts) | What fits in the thread, then the whole conversation as an **HTML file** at the end of it. |
+| The bot can't start a thread in the log channel | The **HTML file** beside the card, and the card says which permission to allow. The settings page warns about this before you save. |
+| **Also attach a copy as a file** is on | The HTML file at the end of the thread too. |
+| **Also send it to the opener by DM** is on | A card telling the opener which ticket closed and why, then the conversation (mentions written out as names), and the file if it didn't all fit. |
+
+The thread needs **Create Public Threads** and **Send Messages in Threads** in
+the log channel. Discord gives both to `@everyone` by default; a server that
+took them away can allow them for the DWEEB bot's role in that channel's
+permissions. Without **Manage Threads** the thread is archived but not locked.
+
 ## Transcripts and the Message Content intent
 
 Discord only shares what members **type** — message text, attachments, embeds
@@ -157,7 +183,7 @@ Without it, the plugin still records who took part and when, plus its own
 messages (the welcome, the intake answers, the close reason), and the
 transcript **says** that the conversation itself couldn't be read rather than
 showing empty bubbles. The config UI shows the same note when `/api/meta`
-reports `messageContent: false`.
+reports `messageContent: false`. The HTML copy, with and without it:
 
 | With the intent | Without it |
 | --- | --- |
@@ -165,9 +191,9 @@ reports `messageContent: false`.
 
 What the plugin does with message content, and nothing more: it reads a ticket
 channel's history **once, when the ticket closes**, and only if that panel has
-transcripts on; it renders the HTML in memory and uploads it to the log channel
-(and the opener's DMs if asked). The text is never written to the plugin's
-database or logs. DWEEB holds no gateway connection, so the REST read at close is
+transcripts on; it builds the transcript in memory and posts it into Discord — the
+thread in the log channel (and the opener's DMs if asked), or the HTML file. The
+text is never written to the plugin's database or logs. DWEEB holds no gateway connection, so the REST read at close is
 the only place the intent applies.
 
 - Below Discord's review threshold (10,000 users, per the portal), turn it on in
@@ -195,12 +221,12 @@ the only place the intent applies.
 | Reply within Discord's 3s window | Every multi-call flow **defers** and edits its reply when done. The only Discord call on the 3s path is a short existence probe, made just when a member is refused at the open limit, and cached for a minute. |
 | Permission mistakes | The most common ticket failure. The pre-flight reports server-wide gaps once (split into *tickets can't open* and *tickets open, but…*) and flags only a category's or log channel's **own** denials. At click time a ticket still opens where it can: with the essential grants if the bot can't hand out Attach Files etc., and at the top of the server if the category is full (Discord's 50), deleted, or closed to the bot — the log channel says so. In thread mode a topic whose own channel is gone or closed to the bot opens in the panel's channel instead, and says so too. |
 | Transient Discord trouble | A short rate limit is waited out and retried; 5xx and timeouts are retried only on idempotent calls (a POST that may have created the channel is never sent twice). |
-| Resource bounds | ≤ 20 staff roles (+ ≤ 10 per topic), ≤ 25 topics, ≤ 5 intake questions (answers ≤ 512 / 1024 chars, enforced in the modal), welcome ≤ 1500 chars, custom reply ≤ 500, open limit ≤ 50, cooldown ≤ 1 day, transcript ≤ 500 messages. |
+| Resource bounds | ≤ 20 staff roles (+ ≤ 10 per topic), ≤ 25 topics, ≤ 5 intake questions (answers ≤ 512 / 1024 chars, enforced in the modal), welcome ≤ 1500 chars, custom reply ≤ 500, open limit ≤ 50, cooldown ≤ 1 day, transcript ≤ 500 messages (≤ 25 posts in its thread, ≤ 8 by DM, the rest in the HTML file). |
 
 The **decision** core is pure and unit-tested — the anti-spam gate, the staff
 check, channel naming, the permission arithmetic ([`perms.rs`](src/perms.rs)),
 the overwrites, every message builder, the transcript
-([`transcript.rs`](src/transcript.rs)), and `custom_id` routing. On top of that,
+([`replay.rs`](src/replay.rs), [`transcript.rs`](src/transcript.rs)), and `custom_id` routing. On top of that,
 [`flow_tests.rs`](src/flow_tests.rs) drives the **real router** — signed
 interactions in — against an in-process fake Discord, pinning the flows only
 the glue can get wrong (double-clicks, races, rollbacks, fallbacks, stale
@@ -322,7 +348,8 @@ button once `tickets:` is in its `MANAGEABLE_PLUGINS`.
 | [`src/store.rs`](src/store.rs) | SQLite: panel configs, the ticket state machine (also the anti-spam ledger), and per-panel numbering. |
 | [`src/discord.rs`](src/discord.rs) | Signature verify, interaction parsing, and the **pure** decisions/builders (gate, staff check, naming, overwrites, every message and reply). |
 | [`src/perms.rs`](src/perms.rs) | Discord permission arithmetic: effective permissions, the grant sets, what the pre-flight names. |
-| [`src/transcript.rs`](src/transcript.rs) | The HTML transcript. |
+| [`src/replay.rs`](src/replay.rs) | The transcript as Discord messages, for the thread and the DM. |
+| [`src/transcript.rs`](src/transcript.rs) | The HTML copy of a transcript. |
 | [`src/timefmt.rs`](src/timefmt.rs) | UTC dates and durations for transcripts and logs. |
 | [`src/rest.rs`](src/rest.rs) | Discord REST: the retry policy, refusal classification, connect/pre-flight, and every click-time call. |
 | [`src/validate.rs`](src/validate.rs) | Input validation. |

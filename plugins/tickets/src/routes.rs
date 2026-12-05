@@ -38,6 +38,7 @@ use tokio::sync::OnceCell;
 use crate::config::Config;
 use crate::discord::{self, Action, Fallback, Interaction, OpenFailure, OpenGate, TemplateCtx};
 use crate::perms::{self, Grants, Overwrite, OVERWRITE_MEMBER};
+use crate::replay;
 use crate::rest::{
     self, BotUser, ChannelSpec, ConnectError, Discord, History, Probe, Refusal, RestError,
     ThreadState,
@@ -1671,35 +1672,168 @@ impl CloseTask {
         self.cfg.transcripts && (self.cfg.log_channel_id.is_some() || self.cfg.transcript_dm)
     }
 
-    /// The close record: the transcript (with the close line as its caption)
-    /// or the bare line, in the log channel — and the transcript by DM if the
-    /// panel asks for it.
+    /// The close record. In the log channel: a close card, and the transcript
+    /// in a thread started on it — the conversation as Discord messages, read
+    /// right there. By DM, if the panel asks: a card for the opener and the
+    /// conversation after it. The HTML copy goes along only when it's asked
+    /// for, when the ticket is too long to post in full, or when no thread
+    /// could be opened.
     async fn file_records(&self, history: Option<History>, now: i64) {
         let d = &self.state.discord;
-        let line = discord::close_log(&self.ticket, &self.closer_id, &self.reason, now);
-        let html = history.map(|h| self.render_transcript(h, now));
+        let record = history.map(|h| self.build_record(h, now));
         if let Some(log) = self.cfg.log_channel_id.as_deref() {
-            let filed = match &html {
-                Some(html) => d
-                    .upload_file(log, &self.transcript_name(), html.as_bytes(), HTML, &line)
-                    .await
-                    .is_ok(),
-                None => false,
-            };
-            if !filed {
-                let _ = d.post_message(log, &discord::log_message(&line)).await;
+            let card = discord::close_card(
+                &self.ticket,
+                &self.closer_id,
+                &self.reason,
+                now,
+                record.as_ref().map(|r| r.stats),
+            );
+            match d.post_message(log, &card).await {
+                Ok(card_id) => {
+                    if let Some(record) = &record {
+                        self.file_transcript(log, &card_id, record).await;
+                    }
+                }
+                Err(e) => {
+                    // The plain line the log always got, with the file if
+                    // there's a transcript: whatever Discord refused in the
+                    // card, a close must still leave a record.
+                    tracing::info!(?e, "couldn't post a close card; filing the plain line");
+                    let line = discord::close_log(&self.ticket, &self.closer_id, &self.reason, now);
+                    let filed = match &record {
+                        Some(r) => d
+                            .upload_file(
+                                log,
+                                &self.transcript_name(),
+                                r.html.as_bytes(),
+                                HTML,
+                                &line,
+                            )
+                            .await
+                            .is_ok(),
+                        None => false,
+                    };
+                    if !filed {
+                        let _ = d.post_message(log, &discord::log_message(&line)).await;
+                    }
+                }
             }
         }
-        if let (true, Some(html)) = (self.cfg.transcript_dm, &html) {
-            self.dm_transcript(html).await;
+        if let (true, Some(record)) = (self.cfg.transcript_dm, &record) {
+            self.dm_transcript(record, now).await;
         }
+    }
+
+    /// The transcript in a thread on the close card, then the thread made
+    /// read-only and archived. Without a thread (the bot lacks Create Public
+    /// Threads, or the server is at its thread cap) it's the HTML file next to
+    /// the card instead.
+    async fn file_transcript(&self, log: &str, card_id: &str, record: &Record) {
+        let d = &self.state.discord;
+        let thread = match d.start_thread(log, card_id, &self.thread_name()).await {
+            Ok(thread) => thread,
+            Err(e) => return self.file_beside_card(log, record, e).await,
+        };
+        let (posted, failure) = self.post_conversation(&thread, &record.staff).await;
+        if let (0, Some(e)) = (posted, failure) {
+            // Not one message went in (no Send Messages in Threads): an empty
+            // thread under the card would only confuse, so take it away and
+            // file the copy beside the card.
+            let audit = self.audit();
+            if d.delete_channel(&thread, &audit).await.is_err() {
+                let _ = d.set_thread_state(&thread, ARCHIVED, &audit).await;
+            }
+            return self.file_beside_card(log, record, e).await;
+        }
+        let cut = failure.is_some() || !record.staff.complete;
+        if cut || self.cfg.transcript_file {
+            let note = file_note(failure.is_some(), cut);
+            let _ = d
+                .upload_file(
+                    &thread,
+                    &self.transcript_name(),
+                    record.html.as_bytes(),
+                    HTML,
+                    note,
+                )
+                .await;
+        }
+        // Read-only and out of the channel's thread list once it's all there.
+        // Locking takes Manage Threads, which a server invited before the bot
+        // asked for it may not have given: archiving alone still tidies up.
+        let audit = self.audit();
+        let done = ThreadState {
+            archived: Some(true),
+            locked: Some(true),
+        };
+        if d.set_thread_state(&thread, done, &audit).await.is_err() {
+            let _ = d.set_thread_state(&thread, ARCHIVED, &audit).await;
+        }
+    }
+
+    /// The HTML copy next to the close card, when the transcript can't go in a
+    /// thread — with the fix, when it was a permission the bot lacks.
+    async fn file_beside_card(&self, log: &str, record: &Record, cause: RestError) {
+        tracing::info!(
+            ?cause,
+            "couldn't file a transcript thread; attaching the file"
+        );
+        let mut note = format!(
+            "\u{1F4C4} **Transcript of ticket #{:04}** — download the file and open it in any web browser to read it.",
+            self.ticket.number
+        );
+        if cause == RestError::Refused(Refusal::MissingPermissions) {
+            note.push_str(
+                "\n-# To read transcripts right here in Discord, allow the bot **Create Public Threads** and **Send Messages in Threads** in this channel.",
+            );
+        }
+        let _ = self
+            .state
+            .discord
+            .upload_file(
+                log,
+                &self.transcript_name(),
+                record.html.as_bytes(),
+                HTML,
+                &note,
+            )
+            .await;
+    }
+
+    /// Post a conversation in order, pacing on Discord's limits; stop at the
+    /// first post that fails. Returns how many went in, and why it stopped.
+    async fn post_conversation(
+        &self,
+        channel: &str,
+        conversation: &replay::Conversation,
+    ) -> (usize, Option<RestError>) {
+        for (i, post) in conversation.posts.iter().enumerate() {
+            if let Err(e) = self.state.discord.post_message_paced(channel, post).await {
+                return (i, Some(e));
+            }
+        }
+        (conversation.posts.len(), None)
     }
 
     fn transcript_name(&self) -> String {
         format!("ticket-{:04}-transcript.html", self.ticket.number)
     }
 
-    fn render_transcript(&self, history: History, now: i64) -> String {
+    /// `Transcript #0042 · Ada` — what the thread chip under the card says.
+    fn thread_name(&self) -> String {
+        let who = self.ticket.opener_name.trim();
+        if who.is_empty() {
+            format!("Transcript #{:04}", self.ticket.number)
+        } else {
+            format!("Transcript #{:04} · {who}", self.ticket.number)
+        }
+    }
+
+    /// Everything a close files, built once from the history: the HTML copy,
+    /// the numbers on the card, and the conversation as posts for each
+    /// reader.
+    fn build_record(&self, history: History, now: i64) -> Record {
         let History {
             messages,
             users,
@@ -1754,35 +1888,131 @@ impl CloseTask {
             truncated,
             content_withheld: withheld,
         };
-        transcript::render(&meta, &messages, &names)
+        let html = transcript::render(&meta, &messages, &names);
+
+        let posts: Vec<&transcript::Message> = messages.iter().filter(|m| !m.system).collect();
+        let people: std::collections::HashSet<&str> = posts
+            .iter()
+            .filter(|m| !m.author_bot)
+            .map(|m| m.author_id.as_str())
+            .collect();
+        let stats = discord::TranscriptStats {
+            messages: posts.len(),
+            people: people.len(),
+            truncated,
+        };
+        let notices = replay::Notices {
+            withheld,
+            truncated,
+            files_gone: self.cfg.close_mode != "lock",
+        };
+        let staff = replay::render(
+            &messages,
+            &names,
+            replay::Reader::Staff,
+            notices,
+            THREAD_POSTS_MAX,
+        );
+        let opener = self.cfg.transcript_dm.then(|| {
+            replay::render(
+                &messages,
+                &names,
+                replay::Reader::Opener,
+                notices,
+                DM_POSTS_MAX,
+            )
+        });
+        Record {
+            html,
+            stats,
+            staff,
+            opener,
+        }
     }
 
-    /// Best-effort: plenty of members keep DMs from server members off.
-    async fn dm_transcript(&self, html: &str) {
+    /// The opener's copy by DM: a card saying which ticket closed and why, the
+    /// conversation, and the file if it didn't all fit (or the panel asks for
+    /// one). Best-effort — plenty of members keep DMs from server members off,
+    /// and a refused card ends it there.
+    async fn dm_transcript(&self, record: &Record, now: i64) {
         let d = &self.state.discord;
-        let note = if self.cfg.guild_name.is_empty() {
-            format!(
-                "\u{1F4DC} Here's the transcript of your ticket #{:04}.",
-                self.ticket.number
-            )
-        } else {
-            format!(
-                "\u{1F4DC} Here's the transcript of your ticket #{:04} in **{}**.",
-                self.ticket.number, self.cfg.guild_name
-            )
+        let Some(conversation) = &record.opener else {
+            return;
         };
-        let sent = match d.open_dm(&self.ticket.opener_id).await {
-            Ok(dm) => {
-                d.upload_file(&dm, &self.transcript_name(), html.as_bytes(), HTML, &note)
-                    .await
+        let dm = match d.open_dm(&self.ticket.opener_id).await {
+            Ok(dm) => dm,
+            Err(e) => {
+                tracing::info!(?e, "couldn't DM a transcript to the opener");
+                return;
             }
-            Err(e) => Err(e),
         };
-        if let Err(e) = sent {
+        let card = discord::opener_close_card(
+            &self.ticket,
+            &self.cfg.guild_name,
+            &self.closer_name,
+            &self.reason,
+            now,
+        );
+        if let Err(e) = d.post_message_paced(&dm, &card).await {
             tracing::info!(?e, "couldn't DM a transcript to the opener");
+            return;
+        }
+        let (_, failure) = self.post_conversation(&dm, conversation).await;
+        let cut = failure.is_some() || !conversation.complete;
+        if cut || self.cfg.transcript_file {
+            let note = file_note(failure.is_some(), cut);
+            let _ = d
+                .upload_file(
+                    &dm,
+                    &self.transcript_name(),
+                    record.html.as_bytes(),
+                    HTML,
+                    note,
+                )
+                .await;
         }
     }
 }
+
+/// Everything a close files about the conversation (see
+/// [`CloseTask::build_record`]).
+struct Record {
+    /// The HTML copy.
+    html: String,
+    /// The numbers on the close card.
+    stats: discord::TranscriptStats,
+    /// The conversation for the transcript thread.
+    staff: replay::Conversation,
+    /// The conversation for the opener's DMs, when the panel sends one.
+    opener: Option<replay::Conversation>,
+}
+
+/// Posts a transcript thread may hold before the rest goes in the HTML file
+/// (about 95,000 characters of conversation — most tickets need one or two).
+const THREAD_POSTS_MAX: usize = 25;
+/// Posts a DM may hold. Fewer: it's someone's inbox.
+const DM_POSTS_MAX: usize = 8;
+
+/// Archive a thread without touching its lock — what the bot may do to a
+/// thread it started without Manage Threads.
+const ARCHIVED: ThreadState = ThreadState {
+    archived: Some(true),
+    locked: None,
+};
+
+/// What the HTML copy at the end of a transcript says it's there for.
+fn file_note(stopped: bool, cut: bool) -> &'static str {
+    match (stopped, cut) {
+        (true, _) => STOPPED_NOTE,
+        (false, true) => TOO_LONG_NOTE,
+        (false, false) => COPY_NOTE,
+    }
+}
+
+const STOPPED_NOTE: &str = "\u{1F4C4} Discord stopped taking this transcript partway, so the whole conversation is in this file — download it and open it in any web browser.";
+const TOO_LONG_NOTE: &str = "\u{1F4C4} This ticket is too long to show here in full to show here in full. The whole conversation is in this file — download it and open it in any web browser.";
+const COPY_NOTE: &str =
+    "\u{1F4C4} A copy of this transcript to keep — download it and open it in any web browser.";
 
 /// Why a delete-mode close didn't delete the ticket. A thread is deleted
 /// under Manage Threads, a channel under Manage Channels.

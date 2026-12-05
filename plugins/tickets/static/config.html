@@ -1152,7 +1152,7 @@ summary .sub {
 
       <label class="lbl" for="logChannel">Log &amp; transcript channel <span class="count">optional</span></label>
       <select id="logChannel"></select>
-      <div class="hint">Where open, close and reopen notices and transcripts are posted.</div>
+      <div class="hint">Where open, close and reopen notices go. Each closed ticket's transcript goes in a thread under its close notice.</div>
       <div class="warn-text" id="logWarn"></div>
     </div>
 
@@ -1206,9 +1206,11 @@ summary .sub {
           <label class="check"><input type="checkbox" id="claimEnabled" checked />
             <span><span class="t">Show a Claim button</span><span class="d">Staff take ownership of a ticket so two people don't double up.</span></span></label>
           <label class="check"><input type="checkbox" id="transcripts" />
-            <span><span class="t">Save a transcript on close</span><span class="d" id="transcriptsHint">Posted to the log channel above.</span></span></label>
+            <span><span class="t">Save a transcript on close</span><span class="d" id="transcriptsHint">The conversation, readable right in Discord.</span></span></label>
           <label class="check"><input type="checkbox" id="transcriptDm" />
-            <span><span class="t">Also DM the transcript to the opener</span><span class="d">Best-effort — members who don't accept DMs from server members won't get it.</span></span></label>
+            <span><span class="t">Also send it to the opener by DM</span><span class="d">Best-effort — members who don't accept DMs from server members won't get it.</span></span></label>
+          <label class="check"><input type="checkbox" id="transcriptFile" />
+            <span><span class="t">Also attach a copy as a file</span><span class="d">An .html file to keep or share outside Discord. A ticket too long to post in full always gets one.</span></span></label>
           <div class="callout warn" id="contentNotice" style="display: none">
             This bot can't read what members type — Discord only shares message text with apps
             that have the <b>Message Content</b> intent, and it's off for this one. Transcripts still
@@ -1322,6 +1324,7 @@ summary .sub {
       let claimEnabled = true;
       let transcripts = false;
       let transcriptDm = false;
+      let transcriptFile = false;
       // Once the admin toggles transcripts themselves, picking a log channel
       // stops switching them on for them.
       let transcriptsTouched = false;
@@ -1437,7 +1440,7 @@ summary .sub {
 
       // What each optional permission the bot lacks costs a ticket.
       const OPTIONAL_EFFECT = {
-        "Attach Files": "members can't attach files in their tickets, and transcripts can't be uploaded",
+        "Attach Files": "members can't attach files in their tickets, and transcript files can't be uploaded",
         "Embed Links": "links won't show previews in tickets",
         "Add Reactions": "members can't react in tickets",
       };
@@ -1452,12 +1455,20 @@ summary .sub {
           : "";
         const log = textChannels.find((c) => c.id === logChannelId);
         const lacks = (log && log.bot_missing) || [];
-        const filesOnly = lacks.length === 1 && lacks[0] === "Attach Files";
-        $("logWarn").textContent = !lacks.length
-          ? ""
-          : filesOnly
-            ? `⚠ The bot can post notices in #${log.name} but can't attach files there, so transcripts won't be uploaded. Allow Attach Files for the DWEEB bot's role in the channel's permissions.`
-            : `⚠ The bot can't post in #${log.name}: it lacks ${lacks.join(", ")} there. Allow ${lacks.length === 1 ? "it" : "them"} for the DWEEB bot's role in the channel's permissions.`;
+        const canPost = !lacks.some((n) => n !== "Attach Files");
+        const lines = [];
+        if (!canPost) {
+          lines.push(`⚠ The bot can't post in #${log.name}: it lacks ${lacks.join(", ")} there. Allow ${lacks.length === 1 ? "it" : "them"} for the DWEEB bot's role in the channel's permissions.`);
+        } else if (log && transcripts) {
+          // A transcript is read in a thread under the close notice; without
+          // the thread permissions it falls back to a file.
+          const threadLacks = log.transcript_missing || [];
+          if (threadLacks.length)
+            lines.push(`⚠ Transcripts will be attached as a file instead of a thread you can read in Discord: the bot lacks ${threadLacks.join(" and ")} in #${log.name}. Allow ${threadLacks.length === 1 ? "it" : "them"} for the DWEEB bot's role in the channel's permissions.`);
+          if (lacks.length)
+            lines.push(`⚠ The bot can't attach files in #${log.name}, so transcript files won't be uploaded. Allow Attach Files for the DWEEB bot's role in the channel's permissions.`);
+        }
+        $("logWarn").textContent = lines.join(" ");
         sendResize();
       }
 
@@ -1734,17 +1745,20 @@ summary .sub {
         $("transcripts").checked = transcripts;
         $("transcriptDm").checked = transcriptDm;
         $("transcriptDm").disabled = !transcripts;
+        $("transcriptFile").checked = transcriptFile;
+        $("transcriptFile").disabled = !transcripts;
         $("transcriptsHint").textContent = !transcripts
           ? hasLog
             ? "Off — only open and close notices go to the log channel."
             : "Off."
           : hasLog
-            ? "Posted to the log channel above."
+            ? "Read right in Discord: the conversation goes in a thread under each close notice in the log channel."
             : transcriptDm
               ? "No log channel is picked, so transcripts only go to the opener by DM."
               : "Pick a log channel above, or DM transcripts to the opener below.";
         $("contentNotice").style.display = transcripts && messageContent === false ? "" : "none";
-        sendResize();
+        // What the log channel lacks depends on whether transcripts are on.
+        renderChannelWarnings();
       }
 
       // ── Topics editor (string select) ─────────────────────────────────────
@@ -2123,6 +2137,10 @@ summary .sub {
         transcriptsTouched = true;
         renderTranscriptsState();
       });
+      $("transcriptFile").addEventListener("change", (e) => {
+        transcriptFile = e.target.checked;
+        renderTranscriptsState();
+      });
       $("transcriptDm").addEventListener("change", (e) => {
         transcriptDm = e.target.checked;
         renderTranscriptsState();
@@ -2310,6 +2328,7 @@ summary .sub {
           claimEnabled = d.claim_enabled !== false;
           transcripts = !!d.transcripts;
           transcriptDm = !!d.transcript_dm;
+          transcriptFile = !!d.transcript_file;
           // A saved panel's transcript choice is deliberate.
           transcriptsTouched = true;
           maxOpen = Number.isInteger(d.max_open_per_user) ? d.max_open_per_user : 1;
@@ -2434,6 +2453,7 @@ summary .sub {
           claim_enabled: claimEnabled,
           transcripts,
           transcript_dm: transcripts && transcriptDm,
+          transcript_file: transcripts && transcriptFile,
           max_open_per_user: maxOpen,
           cooldown_secs: cooldown,
           response: replyMode === "custom" ? { mode: "custom", text: replyText } : { mode: "summary" },

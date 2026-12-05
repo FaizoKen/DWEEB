@@ -1,12 +1,14 @@
-//! The HTML record a closed ticket leaves behind — pure, no I/O.
+//! A closed ticket's conversation as a downloadable HTML file — pure, no I/O.
 //!
 //! The close flow fetches the channel's history (`rest::fetch_history`) and
-//! hands it here already reduced to [`Message`]s; this module decides what the
-//! record says. It is a standalone file an admin downloads from the log channel
-//! (or the opener gets by DM), so it is self-contained — no scripts, no remote
-//! fonts or avatars — and carries a restrictive CSP of its own: every string in
-//! it came from Discord users, and escaping is the first line of defence, not
-//! the only one.
+//! hands it here already reduced to [`Message`]s. The transcript people read
+//! is posted as Discord messages (`replay.rs`); this file is the copy to keep:
+//! attached when a panel asks for one, when a ticket is too long to post in
+//! full, or when the bot can't open a thread in the log channel. It is
+//! standalone, so it is self-contained — no scripts, no remote fonts or
+//! avatars — and carries a restrictive CSP of its own: every string in it came
+//! from Discord users, and escaping is the first line of defence, not the
+//! only one.
 //!
 //! **Message text needs the Message Content intent.** Discord withholds what
 //! members type — `content`, attachments and embeds — from any app without that
@@ -216,12 +218,12 @@ included.</p>",
 }
 
 /// A run of messages sharing one header.
-struct Group<'a> {
-    first: &'a Message,
-    messages: Vec<&'a Message>,
+pub struct Group<'a> {
+    pub first: &'a Message,
+    pub messages: Vec<&'a Message>,
 }
 
-fn group_messages(messages: &[Message]) -> Vec<Group<'_>> {
+pub fn group_messages(messages: &[Message]) -> Vec<Group<'_>> {
     let mut groups: Vec<Group> = Vec::new();
     let mut last_secs: Option<i64> = None;
     for m in messages {
@@ -529,7 +531,7 @@ fn person(p: &Person) -> String {
     )
 }
 
-fn human_size(bytes: u64) -> String {
+pub fn human_size(bytes: u64) -> String {
     match bytes {
         0 => String::new(),
         b if b < 1024 => format!("{b} B"),
